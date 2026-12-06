@@ -1,0 +1,8 @@
+/target/
+/dist/
+/build/
+*.log
+*.tmp
+.DS_Store
+# Toolchain and crate bundles supplied by Google Drive; keep them out of Git.
+/google_drive/
