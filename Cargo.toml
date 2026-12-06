@@ -1,0 +1,24 @@
+[package]
+name = "acroforge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A native, privacy-focused PDF workspace by Tervixa Forge"
+license = "MIT"
+
+[dependencies]
+fontdue = "=0.9.5"
+hayro = "=0.7.1"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+lopdf = { version = "=0.33.0", default-features = false, features = ["nom_parser"] }
+rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
