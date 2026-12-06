@@ -1016,6 +1016,156 @@ impl Canvas {
                     stroke,
                 );
             }
+            "signature" => {
+                self.line(
+                    left + size * 0.13,
+                    mid_y,
+                    left + size * 0.28,
+                    top + size * 0.28,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.28,
+                    top + size * 0.28,
+                    left + size * 0.35,
+                    bottom - size * 0.24,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.35,
+                    bottom - size * 0.24,
+                    mid_x,
+                    top + size * 0.33,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    mid_x,
+                    top + size * 0.33,
+                    right - size * 0.29,
+                    bottom - size * 0.23,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.29,
+                    bottom - size * 0.23,
+                    right - size * 0.13,
+                    mid_y,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.12,
+                    bottom - size * 0.12,
+                    right - size * 0.12,
+                    bottom - size * 0.12,
+                    color,
+                    stroke,
+                );
+            }
+            "undo" => {
+                self.line(
+                    left + size * 0.2,
+                    top + size * 0.38,
+                    left + size * 0.43,
+                    top + size * 0.16,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.2,
+                    top + size * 0.38,
+                    left + size * 0.43,
+                    top + size * 0.58,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.31,
+                    top + size * 0.38,
+                    right - size * 0.3,
+                    top + size * 0.38,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.3,
+                    top + size * 0.38,
+                    right - size * 0.14,
+                    top + size * 0.55,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.14,
+                    top + size * 0.55,
+                    right - size * 0.3,
+                    bottom - size * 0.16,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.3,
+                    bottom - size * 0.16,
+                    left + size * 0.47,
+                    bottom - size * 0.16,
+                    color,
+                    stroke,
+                );
+            }
+            "redo" => {
+                self.line(
+                    right - size * 0.2,
+                    top + size * 0.38,
+                    right - size * 0.43,
+                    top + size * 0.16,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.2,
+                    top + size * 0.38,
+                    right - size * 0.43,
+                    top + size * 0.58,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    right - size * 0.31,
+                    top + size * 0.38,
+                    left + size * 0.3,
+                    top + size * 0.38,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.3,
+                    top + size * 0.38,
+                    left + size * 0.14,
+                    top + size * 0.55,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.14,
+                    top + size * 0.55,
+                    left + size * 0.3,
+                    bottom - size * 0.16,
+                    color,
+                    stroke,
+                );
+                self.line(
+                    left + size * 0.3,
+                    bottom - size * 0.16,
+                    right - size * 0.47,
+                    bottom - size * 0.16,
+                    color,
+                    stroke,
+                );
+            }
             "fit" => {
                 self.line(
                     left + size * 0.15,

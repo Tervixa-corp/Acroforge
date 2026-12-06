@@ -29,6 +29,7 @@ pub enum Tool {
     Highlight,
     Note,
     Pen,
+    Signature,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,10 +56,13 @@ enum Action {
     GoHome,
     Save,
     SaveAs,
+    Undo(u64),
+    Redo(u64),
     FocusHomeSearch,
     FocusDocumentSearch(u64),
     FocusPageNumber(u64),
     FocusNoteDraft(u64),
+    FocusSignatureDraft(u64),
     PreviousPage(u64),
     NextPage(u64),
     JumpToPage(u64, usize),
@@ -66,6 +70,7 @@ enum Action {
     ZoomOut(u64),
     FitPage(u64),
     ToggleSidebar(u64),
+    SetSidebarMode(u64, SidebarMode),
     ToggleTool(u64, Tool),
     RotatePage(u64, i32),
     AskDeletePage(u64),
@@ -79,7 +84,10 @@ enum Action {
     ExportPageRange(u64),
     FocusExportPageRange(u64),
     ConfirmExportPageRange(u64),
+    FocusPasswordInput(u64),
+    ConfirmPassword(u64),
     ExtractText(u64),
+    ExportDocumentText(u64),
     SaveExtractedText(u64),
     ShowAbout,
     DismissNotice,
@@ -88,6 +96,12 @@ enum Action {
     ConfirmDiscard(u64),
     ConfirmQuitSave(u64),
     ConfirmQuitDiscard(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarMode {
+    Pages,
+    Bookmarks,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +116,9 @@ enum TextTarget {
     DocumentSearch(u64),
     PageNumber(u64),
     NoteDraft(u64),
+    SignatureDraft(u64),
     ExportPageRange(u64),
+    PasswordInput(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +127,7 @@ enum Modal {
     UnsavedQuit(u64),
     DeletePage(u64, usize),
     ExportPageRange(u64),
+    PasswordEntry(u64),
     About,
 }
 
@@ -134,13 +151,19 @@ struct DocumentTab {
     scroll_y: f32,
     sidebar_scroll: f32,
     sidebar_open: bool,
+    sidebar_mode: SidebarMode,
     tool: Tool,
     note_draft: String,
+    signature_draft: String,
     search_query: String,
     search_hits: Vec<usize>,
     extracted_text: Option<String>,
     extracted_page: usize,
     export_page_range: String,
+    password_input: String,
+    password_required: bool,
+    password_rejected: bool,
+    password_check_pending: bool,
     rendered: HashMap<RenderKey, Arc<RenderedPage>>,
     requested: HashSet<RenderKey>,
     dirty: bool,
@@ -164,13 +187,19 @@ impl DocumentTab {
             scroll_y: 0.0,
             sidebar_scroll: 0.0,
             sidebar_open: true,
+            sidebar_mode: SidebarMode::Pages,
             tool: Tool::Select,
             note_draft: "Review this passage".to_string(),
+            signature_draft: String::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
             extracted_text: None,
             extracted_page: 0,
             export_page_range: String::new(),
+            password_input: String::new(),
+            password_required: false,
+            password_rejected: false,
+            password_check_pending: false,
             rendered: HashMap::new(),
             requested: HashSet::new(),
             dirty: false,
@@ -419,6 +448,24 @@ impl App {
             Key::Character(value) if command => {
                 let lower = value.to_lowercase();
                 match lower.as_str() {
+                    "z" if shift => {
+                        if let Some(id) = self.active_id {
+                            self.handle_action(Action::Redo(id));
+                        }
+                        return;
+                    }
+                    "z" => {
+                        if let Some(id) = self.active_id {
+                            self.handle_action(Action::Undo(id));
+                        }
+                        return;
+                    }
+                    "y" => {
+                        if let Some(id) = self.active_id {
+                            self.handle_action(Action::Redo(id));
+                        }
+                        return;
+                    }
                     "o" => {
                         self.open_dialog(self.home_tool);
                         return;
@@ -793,6 +840,7 @@ impl App {
             ("Comment", "comment", Tool::Note),
             ("Highlight", "highlight", Tool::Highlight),
             ("Draw", "pen", Tool::Pen),
+            ("Fill & Sign", "signature", Tool::Signature),
             ("Organize", "file", Tool::Select),
         ]
         .into_iter()
@@ -1320,17 +1368,20 @@ impl App {
             .tab(id)
             .and_then(|tab| tab.info.as_ref())
             .is_some_and(|info| info.editable);
+        let compact = width < 1180.0;
         let mut x = 15.0;
         for (tool, label, icon) in [
             (Tool::Select, "Select", "file"),
             (Tool::Highlight, "Highlight", "highlight"),
             (Tool::Note, "Add note", "comment"),
             (Tool::Pen, "Draw", "pen"),
+            (Tool::Signature, "Sign", "signature"),
         ] {
+            let button_width = if compact { 48.0 } else { 106.0 };
             let rect = Rect {
                 x,
                 y: 101.0,
-                width: 106.0,
+                width: button_width,
                 height: 38.0,
             };
             let enabled = tool == Tool::Select || can_edit;
@@ -1340,32 +1391,38 @@ impl App {
             }
             canvas.icon(
                 icon,
-                rect.x + 10.0,
+                if compact {
+                    rect.x + 15.0
+                } else {
+                    rect.x + 10.0
+                },
                 rect.y + 10.0,
                 17.0,
                 if selected { ACCENT } else { MUTED },
             );
-            canvas.text(
-                label,
-                rect.x + 34.0,
-                rect.y + 24.0,
-                10.0,
-                if selected {
-                    ACCENT
-                } else if enabled {
-                    INK
-                } else {
-                    MUTED
-                },
-                selected,
-            );
+            if !compact {
+                canvas.text(
+                    label,
+                    rect.x + 34.0,
+                    rect.y + 24.0,
+                    10.0,
+                    if selected {
+                        ACCENT
+                    } else if enabled {
+                        INK
+                    } else {
+                        MUTED
+                    },
+                    selected,
+                );
+            }
             if enabled {
                 self.hotspots.push(Hotspot {
                     rect,
                     action: Action::ToggleTool(id, tool),
                 });
             }
-            x += 111.0;
+            x += if compact { 54.0 } else { 111.0 };
         }
         canvas.rect(x + 1.0, 105.0, 1.0, 30.0, BORDER);
         x += 16.0;
@@ -1501,6 +1558,45 @@ impl App {
             rect: fit,
             action: Action::FitPage(id),
         });
+        let history_x = fit.x + 46.0;
+        let can_undo = self
+            .tab(id)
+            .and_then(|tab| tab.info.as_ref())
+            .is_some_and(|info| {
+                info.can_undo && !self.tab(id).is_some_and(|tab| tab.page_operation_pending)
+            });
+        let can_redo = self
+            .tab(id)
+            .and_then(|tab| tab.info.as_ref())
+            .is_some_and(|info| {
+                info.can_redo && !self.tab(id).is_some_and(|tab| tab.page_operation_pending)
+            });
+        for (offset, label, icon, enabled, action) in [
+            (0.0, "Undo", "undo", can_undo, Action::Undo(id)),
+            (79.0, "Redo", "redo", can_redo, Action::Redo(id)),
+        ] {
+            let rect = Rect {
+                x: history_x + offset,
+                y: 102.0,
+                width: 72.0,
+                height: 34.0,
+            };
+            draw_button(
+                canvas,
+                rect,
+                label,
+                Some(icon),
+                if enabled {
+                    ButtonStyle::Secondary
+                } else {
+                    ButtonStyle::Tertiary
+                },
+                self.pointer,
+            );
+            if enabled {
+                self.hotspots.push(Hotspot { rect, action });
+            }
+        }
     }
 
     fn draw_tool_rail(&mut self, canvas: &mut Canvas, id: u64, body_top: f32, body_height: f32) {
@@ -1533,6 +1629,7 @@ impl App {
             (Tool::Highlight, "highlight", "Highlight"),
             (Tool::Note, "comment", "Comment"),
             (Tool::Pen, "pen", "Draw"),
+            (Tool::Signature, "signature", "Sign"),
         ]
         .into_iter()
         .enumerate()
@@ -1603,16 +1700,36 @@ impl App {
         window_scale: f32,
     ) {
         let info = self.tab(id).and_then(|tab| tab.info.clone());
-        let sidebar_scroll = self.tab(id).map(|tab| tab.sidebar_scroll).unwrap_or(0.0);
+        let sidebar_mode = self
+            .tab(id)
+            .map(|tab| tab.sidebar_mode)
+            .unwrap_or(SidebarMode::Pages);
         let can_reorder = info.as_ref().is_some_and(|info| info.editable)
             && !self.tab(id).is_some_and(|tab| tab.page_operation_pending);
         let title = info
             .as_ref()
-            .map(|info| format!("{} pages", info.page_count))
-            .unwrap_or_else(|| "Pages".to_string());
-        canvas.text("PAGES", x + 15.0, top + 24.0, 9.0, MUTED, true);
+            .map(|info| match sidebar_mode {
+                SidebarMode::Pages => format!("{} pages", info.page_count),
+                SidebarMode::Bookmarks => format!("{} bookmarks", info.bookmarks.len()),
+            })
+            .unwrap_or_else(|| match sidebar_mode {
+                SidebarMode::Pages => "Pages".to_string(),
+                SidebarMode::Bookmarks => "Bookmarks".to_string(),
+            });
+        canvas.text(
+            if sidebar_mode == SidebarMode::Pages {
+                "PAGES"
+            } else {
+                "BOOKMARKS"
+            },
+            x + 15.0,
+            top + 24.0,
+            9.0,
+            MUTED,
+            true,
+        );
         canvas.text(&title, x + 15.0, top + 43.0, 11.0, INK, true);
-        if info.as_ref().is_some_and(|info| info.editable) {
+        if sidebar_mode == SidebarMode::Pages && info.as_ref().is_some_and(|info| info.editable) {
             let duplicate = Rect {
                 x: x + width - 97.0,
                 y: top + 8.0,
@@ -1690,14 +1807,130 @@ impl App {
             );
             return;
         };
-        let scroll_top = top + 56.0;
+        let tabs_y = top + 51.0;
+        let tab_width = (width - 28.0) / 2.0;
+        for (index, (mode, label)) in [
+            (SidebarMode::Pages, "Pages"),
+            (SidebarMode::Bookmarks, "Bookmarks"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = Rect {
+                x: x + 10.0 + index as f32 * (tab_width + 8.0),
+                y: tabs_y,
+                width: tab_width,
+                height: 27.0,
+            };
+            let selected = sidebar_mode == mode;
+            canvas.rounded_rect(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                8.0,
+                if selected { WHITE } else { BG },
+            );
+            if selected {
+                canvas.border(rect.x, rect.y, rect.width, rect.height, BORDER, 1.0);
+            }
+            canvas.text(
+                label,
+                rect.x + 8.0,
+                rect.y + 18.0,
+                8.5,
+                if selected { ACCENT } else { MUTED },
+                selected,
+            );
+            self.hotspots.push(Hotspot {
+                rect,
+                action: Action::SetSidebarMode(id, mode),
+            });
+        }
+
+        if sidebar_mode == SidebarMode::Bookmarks {
+            let list_top = top + 87.0;
+            let row_height = 42.0;
+            let total_height = info.bookmarks.len() as f32 * row_height;
+            let visible_height = (height - (list_top - top) - 8.0).max(0.0);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.sidebar_scroll = tab
+                    .sidebar_scroll
+                    .min((total_height - visible_height).max(0.0));
+            }
+            let sidebar_scroll = self.tab(id).map(|tab| tab.sidebar_scroll).unwrap_or(0.0);
+            if info.bookmarks.is_empty() {
+                canvas.text(
+                    "No bookmarks in this PDF",
+                    x + 16.0,
+                    list_top + 29.0,
+                    9.0,
+                    MUTED,
+                    false,
+                );
+            } else {
+                for (index, bookmark) in info.bookmarks.iter().enumerate() {
+                    let row_y = list_top + index as f32 * row_height - sidebar_scroll;
+                    if row_y + row_height < list_top || row_y > top + height {
+                        continue;
+                    }
+                    let indent = (bookmark.depth as f32 * 10.0).min(48.0);
+                    let row_x = x + 8.0 + indent;
+                    let row_width = (width - 16.0 - indent).max(28.0);
+                    let selected = self
+                        .tab(id)
+                        .is_some_and(|tab| tab.current_page == bookmark.page);
+                    if selected {
+                        canvas.rounded_rect(row_x, row_y + 2.0, row_width, 35.0, 8.0, ACCENT_LIGHT);
+                    }
+                    canvas.icon(
+                        "bookmark",
+                        row_x + 7.0,
+                        row_y + 10.0,
+                        14.0,
+                        if selected { ACCENT } else { MUTED },
+                    );
+                    canvas.text_ellipsis(
+                        &bookmark.title,
+                        row_x + 27.0,
+                        row_y + 23.0,
+                        (row_width - 62.0).max(20.0),
+                        8.5,
+                        if selected { ACCENT } else { INK },
+                        selected,
+                    );
+                    canvas.text(
+                        &format!("{}", bookmark.page + 1),
+                        row_x + row_width - 29.0,
+                        row_y + 23.0,
+                        8.0,
+                        MUTED,
+                        false,
+                    );
+                    self.hotspots.push(Hotspot {
+                        rect: Rect {
+                            x: row_x,
+                            y: row_y,
+                            width: row_width,
+                            height: row_height,
+                        },
+                        action: Action::JumpToPage(id, bookmark.page),
+                    });
+                }
+            }
+            return;
+        }
+
+        let scroll_top = top + 87.0;
         let card_height = 137.0;
         let total_height = info.page_count as f32 * (card_height + 9.0);
+        let visible_height = (height - (scroll_top - top) - 8.0).max(0.0);
         if let Some(tab) = self.tab_mut(id) {
             tab.sidebar_scroll = tab
                 .sidebar_scroll
-                .min((total_height - height + 70.0).max(0.0));
+                .min((total_height - visible_height).max(0.0));
         }
+        let sidebar_scroll = self.tab(id).map(|tab| tab.sidebar_scroll).unwrap_or(0.0);
         for page in 0..info.page_count {
             let row_y = scroll_top + page as f32 * (card_height + 9.0) - sidebar_scroll;
             if row_y + card_height < top + 50.0 || row_y > top + height {
@@ -2035,6 +2268,7 @@ impl App {
                 Tool::Highlight => "Highlight · drag over an area on the page",
                 Tool::Note => "Note · click anywhere on the page to pin a comment",
                 Tool::Pen => "Draw · drag to add a visible ink mark",
+                Tool::Signature => "Fill & Sign · click the page to place a visible text signature",
             };
             canvas.rounded_rect(
                 center_left + 15.0,
@@ -2092,6 +2326,10 @@ impl App {
         let note_draft = self
             .tab(id)
             .map(|tab| tab.note_draft.clone())
+            .unwrap_or_default();
+        let signature_draft = self
+            .tab(id)
+            .map(|tab| tab.signature_draft.clone())
             .unwrap_or_default();
         if !search_query.is_empty() && self.focus == Some(TextTarget::DocumentSearch(id)) {
             canvas.rounded_rect(
@@ -2236,6 +2474,68 @@ impl App {
                 action: Action::FocusNoteDraft(id),
             });
             card_y += 58.0;
+        } else if active_tool == Tool::Signature {
+            let draft_rect = Rect {
+                x: x + 14.0,
+                y: card_y,
+                width: card_w,
+                height: 48.0,
+            };
+            canvas.rounded_rect(
+                draft_rect.x,
+                draft_rect.y,
+                draft_rect.width,
+                draft_rect.height,
+                11.0,
+                Color::rgb(248, 247, 255),
+            );
+            canvas.border(
+                draft_rect.x,
+                draft_rect.y,
+                draft_rect.width,
+                draft_rect.height,
+                Color::rgb(222, 218, 255),
+                1.0,
+            );
+            canvas.text(
+                "SIGNATURE TEXT",
+                draft_rect.x + 10.0,
+                draft_rect.y + 15.0,
+                7.0,
+                ACCENT,
+                true,
+            );
+            let value = if signature_draft.is_empty() {
+                "Type your name"
+            } else {
+                &signature_draft
+            };
+            canvas.text_ellipsis(
+                value,
+                draft_rect.x + 10.0,
+                draft_rect.y + 34.0,
+                draft_rect.width - 18.0,
+                8.5,
+                if signature_draft.is_empty() {
+                    MUTED
+                } else {
+                    INK
+                },
+                false,
+            );
+            self.hotspots.push(Hotspot {
+                rect: draft_rect,
+                action: Action::FocusSignatureDraft(id),
+            });
+            canvas.text(
+                "Visible text only · not a certificate signature",
+                x + 16.0,
+                card_y + 63.0,
+                7.5,
+                MUTED,
+                false,
+            );
+            card_y += 72.0;
         }
         canvas.rounded_rect(
             x + 14.0,
@@ -2553,28 +2853,49 @@ impl App {
         }
 
         card_y += 168.0;
+        let text_button_gap = 6.0;
+        let text_button_width = (card_w - text_button_gap) / 2.0;
         let extract = Rect {
             x: x + 14.0,
             y: card_y,
-            width: card_w,
+            width: text_button_width,
             height: 39.0,
+        };
+        let export_all_text = Rect {
+            x: extract.x + text_button_width + text_button_gap,
+            y: card_y,
+            width: text_button_width,
+            height: 39.0,
+        };
+        let text_button_style = if can_edit {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Tertiary
         };
         draw_button(
             canvas,
             extract,
-            "Extract page text",
+            "Page text",
             Some("file"),
-            if can_edit {
-                ButtonStyle::Secondary
-            } else {
-                ButtonStyle::Tertiary
-            },
+            text_button_style,
+            self.pointer,
+        );
+        draw_button(
+            canvas,
+            export_all_text,
+            "All text",
+            Some("download"),
+            text_button_style,
             self.pointer,
         );
         if can_edit {
             self.hotspots.push(Hotspot {
                 rect: extract,
                 action: Action::ExtractText(id),
+            });
+            self.hotspots.push(Hotspot {
+                rect: export_all_text,
+                action: Action::ExportDocumentText(id),
             });
         }
         if extracted.is_some() {
@@ -2816,6 +3137,130 @@ impl App {
         });
     }
 
+    fn draw_password_modal(&mut self, canvas: &mut Canvas, width: f32, height: f32, id: u64) {
+        let modal_width = 420.0_f32.min(width - 36.0);
+        let modal_height = 250.0;
+        let modal_x = (width - modal_width) / 2.0;
+        let modal_y = (height - modal_height) / 2.0;
+        let (password, rejected, pending) = self
+            .tab(id)
+            .map(|tab| {
+                (
+                    tab.password_input.clone(),
+                    tab.password_rejected,
+                    tab.password_check_pending,
+                )
+            })
+            .unwrap_or_default();
+        let target = TextTarget::PasswordInput(id);
+        canvas.rounded_rect(modal_x, modal_y, modal_width, modal_height, 18.0, WHITE);
+        canvas.text(
+            "Password-protected PDF",
+            modal_x + 26.0,
+            modal_y + 39.0,
+            17.0,
+            INK,
+            true,
+        );
+        canvas.text_ellipsis(
+            "Your password is checked locally and never sent anywhere.",
+            modal_x + 26.0,
+            modal_y + 64.0,
+            modal_width - 52.0,
+            9.0,
+            MUTED,
+            false,
+        );
+        let field = Rect {
+            x: modal_x + 26.0,
+            y: modal_y + 82.0,
+            width: modal_width - 52.0,
+            height: 54.0,
+        };
+        canvas.rounded_rect(field.x, field.y, field.width, field.height, 10.0, BG);
+        canvas.border(
+            field.x,
+            field.y,
+            field.width,
+            field.height,
+            if self.focus == Some(target) {
+                ACCENT
+            } else {
+                BORDER
+            },
+            1.0,
+        );
+        canvas.text("PASSWORD", field.x + 11.0, field.y + 16.0, 7.0, MUTED, true);
+        let masked = "*".repeat(password.chars().count().min(64));
+        canvas.text_ellipsis(
+            if masked.is_empty() {
+                "Enter password"
+            } else {
+                &masked
+            },
+            field.x + 11.0,
+            field.y + 39.0,
+            field.width - 22.0,
+            9.0,
+            if masked.is_empty() { MUTED } else { INK },
+            false,
+        );
+        self.hotspots.push(Hotspot {
+            rect: field,
+            action: Action::FocusPasswordInput(id),
+        });
+        let status = if rejected {
+            "Incorrect password. Please try again."
+        } else {
+            "Legacy RC4 only; modern AES encryption is not supported yet."
+        };
+        canvas.text_ellipsis(
+            status,
+            modal_x + 26.0,
+            modal_y + 160.0,
+            modal_width - 52.0,
+            8.5,
+            if rejected { RED } else { MUTED },
+            false,
+        );
+        let cancel = Rect {
+            x: modal_x + 24.0,
+            y: modal_y + 190.0,
+            width: 112.0,
+            height: 38.0,
+        };
+        let open = Rect {
+            x: modal_x + modal_width - 150.0,
+            y: modal_y + 190.0,
+            width: 124.0,
+            height: 38.0,
+        };
+        draw_button(
+            canvas,
+            cancel,
+            "Cancel",
+            None,
+            ButtonStyle::Secondary,
+            self.pointer,
+        );
+        draw_button(
+            canvas,
+            open,
+            if pending { "Checking…" } else { "Open PDF" },
+            None,
+            ButtonStyle::Primary,
+            self.pointer,
+        );
+        self.hotspots.push(Hotspot {
+            rect: cancel,
+            action: Action::CancelModal,
+        });
+        self.hotspots.push(Hotspot {
+            rect: open,
+            action: Action::ConfirmPassword(id),
+        });
+    }
+
     fn draw_modal(&mut self, canvas: &mut Canvas, width: f32, height: f32) {
         let Some(modal) = self.modal else {
             return;
@@ -2823,6 +3268,10 @@ impl App {
         canvas.rect(0.0, 0.0, width, height, Color::rgba(18, 27, 43, 115));
         if let Modal::ExportPageRange(id) = modal {
             self.draw_page_range_modal(canvas, width, height, id);
+            return;
+        }
+        if let Modal::PasswordEntry(id) = modal {
+            self.draw_password_modal(canvas, width, height, id);
             return;
         }
         let (title, detail, primary, primary_action, secondary, secondary_action) = match modal {
@@ -2858,6 +3307,7 @@ impl App {
                 "Cancel",
                 Action::CancelModal,
             ),
+            Modal::PasswordEntry(_) => unreachable!("password entry has its own modal"),
             Modal::About => (
                 "AcroForge",
                 "A native PDF workspace by Tervixa.corp · Tervixa Forge. Files stay on your device.",
@@ -3028,6 +3478,35 @@ impl App {
                 self.ink_stroke = Some((page_hit.page, vec![(normalized_x, normalized_y)]));
                 self.focus = None;
             }
+            Tool::Signature => {
+                let signature = self
+                    .tab(id)
+                    .map(|tab| tab.signature_draft.trim().to_string())
+                    .unwrap_or_default();
+                if signature.is_empty() {
+                    self.focus = Some(TextTarget::SignatureDraft(id));
+                    self.show_notice(
+                        "Type your name in the Fill & Sign panel first".to_string(),
+                        true,
+                    );
+                    return;
+                }
+                if !self.begin_page_operation(id) {
+                    self.show_notice(
+                        "Wait for the current PDF change to finish first".to_string(),
+                        true,
+                    );
+                    return;
+                }
+                self.worker.send(WorkerCommand::AddSignature {
+                    id,
+                    page: page_hit.page,
+                    x: normalized_x,
+                    y: normalized_y,
+                    name: signature,
+                });
+                self.status_message = "Placing a visible text signature…".to_string();
+            }
         }
     }
 
@@ -3086,6 +3565,33 @@ impl App {
         self.status_message = "Adding highlight…".to_string();
     }
 
+    fn apply_history(&mut self, id: u64, undo: bool) {
+        let available = self
+            .tab(id)
+            .and_then(|tab| tab.info.as_ref())
+            .is_some_and(|info| info.editable && if undo { info.can_undo } else { info.can_redo });
+        if !available {
+            return;
+        }
+        if !self.begin_page_operation(id) {
+            self.show_notice(
+                "Wait for the current PDF change to finish first".to_string(),
+                true,
+            );
+            return;
+        }
+        self.worker.send(if undo {
+            WorkerCommand::Undo { id }
+        } else {
+            WorkerCommand::Redo { id }
+        });
+        self.status_message = if undo {
+            "Undoing the last PDF change…".to_string()
+        } else {
+            "Redoing the last PDF change…".to_string()
+        };
+    }
+
     fn begin_page_operation(&mut self, id: u64) -> bool {
         let Some(tab) = self.tab_mut(id) else {
             return false;
@@ -3119,7 +3625,12 @@ impl App {
             Action::SwitchTab(id) => {
                 self.active_id = Some(id);
                 self.focus = None;
-                self.modal = None;
+                if self.tab(id).is_some_and(|tab| tab.password_required) {
+                    self.modal = Some(Modal::PasswordEntry(id));
+                    self.focus = Some(TextTarget::PasswordInput(id));
+                } else {
+                    self.modal = None;
+                }
             }
             Action::CloseTab(id) => self.close_tab(id),
             Action::GoHome => {
@@ -3133,6 +3644,8 @@ impl App {
                 }
             }
             Action::SaveAs => self.save_as_dialog(),
+            Action::Undo(id) => self.apply_history(id, true),
+            Action::Redo(id) => self.apply_history(id, false),
             Action::FocusHomeSearch => {
                 self.focus = Some(TextTarget::HomeSearch);
             }
@@ -3153,12 +3666,24 @@ impl App {
                 }
             }
             Action::FocusNoteDraft(id) => self.focus = Some(TextTarget::NoteDraft(id)),
+            Action::FocusSignatureDraft(id) => {
+                self.focus = Some(TextTarget::SignatureDraft(id));
+            }
             Action::FocusExportPageRange(id) => {
                 self.focus = Some(TextTarget::ExportPageRange(id));
                 if let Some(tab) = self.tab_mut(id) {
                     tab.export_page_range.clear();
                 }
             }
+            Action::FocusPasswordInput(id) => {
+                if self.tab(id).is_some_and(|tab| !tab.password_check_pending) {
+                    self.focus = Some(TextTarget::PasswordInput(id));
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.password_rejected = false;
+                    }
+                }
+            }
+            Action::ConfirmPassword(id) => self.submit_password(id),
             Action::PreviousPage(id) => self.previous_page(id),
 
             Action::NextPage(id) => self.next_page(id),
@@ -3169,6 +3694,12 @@ impl App {
             Action::ToggleSidebar(id) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.sidebar_open = !tab.sidebar_open;
+                }
+            }
+            Action::SetSidebarMode(id, mode) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.sidebar_mode = mode;
+                    tab.sidebar_scroll = 0.0;
                 }
             }
             Action::ToggleTool(id, tool) => {
@@ -3287,6 +3818,7 @@ impl App {
                 self.worker.send(WorkerCommand::ExtractText { id, page });
                 self.status_message = "Extracting page text…".to_string();
             }
+            Action::ExportDocumentText(id) => self.export_document_text_dialog(id),
             Action::SaveExtractedText(id) => self.export_extracted_text_dialog(id),
             Action::ShowAbout => self.modal = Some(Modal::About),
             Action::DismissNotice => self.notice = None,
@@ -3319,6 +3851,7 @@ impl App {
         match event {
             WorkerEvent::Opened { id, result } => match result {
                 Ok(info) => {
+                    let requires_save_as = info.requires_save_as;
                     if let Some(tab) = self.tab_mut(id) {
                         tab.title = info.title.clone();
                         tab.path = info.path.clone();
@@ -3329,22 +3862,69 @@ impl App {
                         }
                         tab.info = Some(info);
                         tab.error = None;
+                        tab.password_required = false;
+                        tab.password_rejected = false;
+                        tab.password_check_pending = false;
+                        tab.password_input.clear();
                         tab.zoom = 0.0;
                         tab.scroll_y = 0.0;
                         tab.dirty = false;
                     }
+                    if self.modal == Some(Modal::PasswordEntry(id)) {
+                        self.modal = None;
+                        self.focus = None;
+                    }
                     self.remember_recent(
                         self.tab(id).map(|tab| tab.path.clone()).unwrap_or_default(),
                     );
-                    self.status_message = "PDF ready · processing stays on this device".to_string();
+                    self.status_message = if requires_save_as {
+                        "Password accepted · decrypted locally; Save As creates an unprotected copy"
+                            .to_string()
+                    } else {
+                        "PDF ready · processing stays on this device".to_string()
+                    };
                 }
                 Err(error) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.error = Some(error.clone());
+                        tab.password_required = false;
+                        tab.password_rejected = false;
+                        tab.password_check_pending = false;
+                        tab.password_input.clear();
+                    }
+                    if self.modal == Some(Modal::PasswordEntry(id)) {
+                        self.modal = None;
+                        self.focus = None;
                     }
                     self.show_notice(error, true);
                 }
             },
+            WorkerEvent::PasswordRequired { id } => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.password_required = true;
+                    tab.password_rejected = false;
+                    tab.password_check_pending = false;
+                    tab.password_input.clear();
+                }
+                if self.active_id == Some(id) {
+                    self.modal = Some(Modal::PasswordEntry(id));
+                    self.focus = Some(TextTarget::PasswordInput(id));
+                    self.status_message = "Enter the PDF password to continue".to_string();
+                }
+            }
+            WorkerEvent::PasswordRejected { id } => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.password_required = true;
+                    tab.password_rejected = true;
+                    tab.password_check_pending = false;
+                    tab.password_input.clear();
+                }
+                if self.active_id == Some(id) {
+                    self.modal = Some(Modal::PasswordEntry(id));
+                    self.focus = Some(TextTarget::PasswordInput(id));
+                    self.status_message = "That password was not accepted; try again".to_string();
+                }
+            }
             WorkerEvent::PageRendered {
                 id,
                 page,
@@ -3391,6 +3971,8 @@ impl App {
                         if let Some(info) = tab.info.as_mut() {
                             info.path = path.clone();
                             info.title = file_title(&path);
+                            info.requires_save_as = false;
+                            info.dirty = false;
                         }
                         tab.dirty = false;
                     }
@@ -3403,13 +3985,18 @@ impl App {
                         self.continue_quit();
                     }
                 }
-                Err(error) => self.show_notice(error, true),
+                Err(error) => {
+                    self.pending_close.remove(&id);
+                    self.pending_quit = false;
+                    self.show_notice(error, true);
+                }
             },
             WorkerEvent::Edited { id, result } => {
                 self.finish_page_operation(id, result.is_ok());
                 match result {
                     Ok(info) => {
-                        if let Some(tab) = self.tab_mut(id) {
+                        let dirty = info.dirty;
+                        let search_query = if let Some(tab) = self.tab_mut(id) {
                             tab.info = Some(info);
                             tab.current_page = tab.current_page.min(
                                 tab.info
@@ -3420,16 +4007,37 @@ impl App {
                             tab.page_input = (tab.current_page + 1).to_string();
                             tab.rendered.clear();
                             tab.requested.clear();
-                            tab.dirty = true;
+                            tab.search_hits.clear();
+                            tab.dirty = dirty;
                             tab.extracted_text = None;
+                            tab.search_query.clone()
+                        } else {
+                            String::new()
+                        };
+                        let current_page = self.tab(id).map(|tab| tab.current_page).unwrap_or(0);
+                        self.go_to_page(id, current_page);
+                        if !search_query.trim().is_empty() {
+                            self.worker.send(WorkerCommand::Search {
+                                id,
+                                query: search_query,
+                            });
                         }
-                        self.show_notice("Change applied · save to keep it".to_string(), false);
+                        self.show_notice(
+                            if dirty {
+                                "Change applied · save to keep it"
+                            } else {
+                                "Document matches its saved version"
+                            }
+                            .to_string(),
+                            false,
+                        );
                     }
                     Err(error) => self.show_notice(error, true),
                 }
             }
             WorkerEvent::PageDeleted { id, page, result } => match result {
                 Ok(info) => {
+                    let dirty = info.dirty;
                     let search_query = if let Some(tab) = self.tab_mut(id) {
                         let selected_page = if tab.current_page == page {
                             page.min(info.page_count.saturating_sub(1))
@@ -3444,7 +4052,7 @@ impl App {
                         tab.page_input = (selected_page + 1).to_string();
                         tab.rendered.clear();
                         tab.requested.clear();
-                        tab.dirty = true;
+                        tab.dirty = dirty;
                         tab.page_operation_pending = false;
                         tab.page_operation_dirty_before = None;
                         tab.search_hits.clear();
@@ -3475,6 +4083,7 @@ impl App {
                 result,
             } => match result {
                 Ok(info) => {
+                    let dirty = info.dirty;
                     let search_query = if let Some(tab) = self.tab_mut(id) {
                         let selected_page = if tab.current_page == from {
                             to
@@ -3491,7 +4100,7 @@ impl App {
                         tab.page_input = (selected_page + 1).to_string();
                         tab.rendered.clear();
                         tab.requested.clear();
-                        tab.dirty = true;
+                        tab.dirty = dirty;
                         tab.page_operation_pending = false;
                         tab.page_operation_dirty_before = None;
                         tab.search_hits.clear();
@@ -3519,6 +4128,7 @@ impl App {
             },
             WorkerEvent::PageInserted { id, index, result } => match result {
                 Ok(info) => {
+                    let dirty = info.dirty;
                     let search_query = if let Some(tab) = self.tab_mut(id) {
                         let inserted_page = index.min(info.page_count.saturating_sub(1));
                         tab.info = Some(info);
@@ -3526,7 +4136,7 @@ impl App {
                         tab.page_input = (inserted_page + 1).to_string();
                         tab.rendered.clear();
                         tab.requested.clear();
-                        tab.dirty = true;
+                        tab.dirty = dirty;
                         tab.page_operation_pending = false;
                         tab.page_operation_dirty_before = None;
                         tab.search_hits.clear();
@@ -3557,6 +4167,7 @@ impl App {
                 result,
             } => match result {
                 Ok(info) => {
+                    let dirty = info.dirty;
                     let search_query = if let Some(tab) = self.tab_mut(id) {
                         let first_imported_page =
                             start_index.min(info.page_count.saturating_sub(1));
@@ -3565,7 +4176,7 @@ impl App {
                         tab.page_input = (first_imported_page + 1).to_string();
                         tab.rendered.clear();
                         tab.requested.clear();
-                        tab.dirty = true;
+                        tab.dirty = dirty;
                         tab.page_operation_pending = false;
                         tab.page_operation_dirty_before = None;
                         tab.search_hits.clear();
@@ -3662,13 +4273,28 @@ impl App {
         let Some(id) = self.active_id else {
             return;
         };
+        self.save_as_dialog_for(id);
+    }
+
+    fn save_as_dialog_for(&mut self, id: u64) {
         if !self.ensure_document_editable(id) {
             return;
         }
-        let name = self
+        let (name, requires_save_as) = self
             .tab(id)
-            .map(|tab| tab.title.clone())
-            .unwrap_or_else(|| "document.pdf".to_string());
+            .map(|tab| {
+                (
+                    tab.title.clone(),
+                    tab.info.as_ref().is_some_and(|info| info.requires_save_as),
+                )
+            })
+            .unwrap_or_else(|| ("document.pdf".to_string(), false));
+        if requires_save_as {
+            self.show_notice(
+                "Saving a copy removes the PDF's original password protection.".to_string(),
+                false,
+            );
+        }
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF document", &["pdf"])
             .set_file_name(&name)
@@ -3676,6 +4302,9 @@ impl App {
         {
             let path = with_extension_if_missing(path, "pdf");
             self.save_document(id, Some(path));
+        } else {
+            self.pending_close.remove(&id);
+            self.pending_quit = false;
         }
     }
 
@@ -3822,6 +4451,37 @@ impl App {
         }
     }
 
+    fn export_document_text_dialog(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        if !tab.info.as_ref().is_some_and(|info| info.editable) {
+            self.show_notice(
+                "Text export is unavailable for this read-only PDF".to_string(),
+                true,
+            );
+            return;
+        }
+        if tab.page_operation_pending {
+            self.show_notice(
+                "Wait for the current PDF change to finish before exporting text".to_string(),
+                true,
+            );
+            return;
+        }
+        let name = format!("{}-text.txt", path_stem(&tab.title));
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Text file", &["txt"])
+            .set_file_name(&name)
+            .save_file()
+        {
+            let path = with_extension_if_missing(path, "txt");
+            self.worker
+                .send(WorkerCommand::ExportDocumentText { id, path });
+            self.status_message = "Exporting text from all PDF pages…".to_string();
+        }
+    }
+
     fn export_extracted_text_dialog(&mut self, id: u64) {
         if self.tab(id).is_some_and(|tab| tab.page_operation_pending) {
             self.show_notice(
@@ -3855,9 +4515,26 @@ impl App {
     }
 
     fn open_path(&mut self, path: PathBuf, tool: Tool) {
-        if let Some(tab) = self.tabs.iter().find(|tab| same_path(&tab.path, &path)) {
-            self.active_id = Some(tab.id);
+        let existing = self
+            .tabs
+            .iter()
+            .find(|tab| same_path(&tab.path, &path))
+            .map(|tab| (tab.id, tab.password_required));
+        if let Some((id, password_required)) = existing {
+            self.active_id = Some(id);
+            if password_required {
+                self.modal = Some(Modal::PasswordEntry(id));
+                self.focus = Some(TextTarget::PasswordInput(id));
+            } else {
+                if matches!(self.modal, Some(Modal::PasswordEntry(_))) {
+                    self.modal = None;
+                }
+                self.focus = None;
+            }
             return;
+        }
+        if matches!(self.modal, Some(Modal::PasswordEntry(_))) {
+            self.modal = None;
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -3900,14 +4577,48 @@ impl App {
         true
     }
 
+    fn submit_password(&mut self, id: u64) {
+        let Some((path, password, required, pending)) = self.tab(id).map(|tab| {
+            (
+                tab.path.clone(),
+                tab.password_input.clone(),
+                tab.password_required,
+                tab.password_check_pending,
+            )
+        }) else {
+            return;
+        };
+        if !required || pending {
+            return;
+        }
+        if let Some(tab) = self.tab_mut(id) {
+            tab.password_input.clear();
+            tab.password_rejected = false;
+            tab.password_check_pending = true;
+        }
+        self.focus = None;
+        self.worker
+            .send(WorkerCommand::OpenWithPassword { id, path, password });
+        self.status_message = "Checking the PDF password locally…".to_string();
+    }
+
     fn save_document(&mut self, id: u64, path: Option<PathBuf>) {
         if !self.ensure_document_editable(id) {
             return;
         }
-        let Some(tab) = self.tab(id) else {
+        let Some((tab_path, requires_save_as)) = self.tab(id).map(|tab| {
+            (
+                tab.path.clone(),
+                tab.info.as_ref().is_some_and(|info| info.requires_save_as),
+            )
+        }) else {
             return;
         };
-        let target = path.unwrap_or_else(|| tab.path.clone());
+        if path.is_none() && requires_save_as {
+            self.save_as_dialog_for(id);
+            return;
+        }
+        let target = path.unwrap_or(tab_path);
         if target.as_os_str().is_empty() {
             self.show_notice("Choose a destination to save this PDF".to_string(), true);
             return;
@@ -4129,7 +4840,13 @@ impl App {
             TextTarget::NoteDraft(id) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.note_draft.push_str(&sanitized);
-                    tab.note_draft.truncate(256);
+                    tab.note_draft = tab.note_draft.chars().take(256).collect();
+                }
+            }
+            TextTarget::SignatureDraft(id) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.signature_draft.push_str(&sanitized);
+                    tab.signature_draft = tab.signature_draft.chars().take(80).collect();
                 }
             }
             TextTarget::ExportPageRange(id) => {
@@ -4142,6 +4859,15 @@ impl App {
                             tab.export_page_range.push(character);
                         }
                     }
+                }
+            }
+            TextTarget::PasswordInput(id) => {
+                if let Some(tab) = self.tab_mut(id)
+                    && !tab.password_check_pending
+                {
+                    tab.password_input.push_str(&sanitized);
+                    tab.password_input = tab.password_input.chars().take(256).collect();
+                    tab.password_rejected = false;
                 }
             }
         }
@@ -4167,9 +4893,22 @@ impl App {
                     tab.note_draft.pop();
                 }
             }
+            Some(TextTarget::SignatureDraft(id)) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.signature_draft.pop();
+                }
+            }
             Some(TextTarget::ExportPageRange(id)) => {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.export_page_range.pop();
+                }
+            }
+            Some(TextTarget::PasswordInput(id)) => {
+                if let Some(tab) = self.tab_mut(id)
+                    && !tab.password_check_pending
+                {
+                    tab.password_input.pop();
+                    tab.password_rejected = false;
                 }
             }
             None => {}
@@ -4190,8 +4929,9 @@ impl App {
                     .unwrap_or(1);
                 self.go_to_page(id, page.saturating_sub(1));
             }
-            TextTarget::NoteDraft(_) => self.focus = None,
+            TextTarget::NoteDraft(_) | TextTarget::SignatureDraft(_) => self.focus = None,
             TextTarget::ExportPageRange(id) => self.export_page_range_dialog(id),
+            TextTarget::PasswordInput(id) => self.submit_password(id),
         }
     }
 
@@ -4218,8 +4958,21 @@ impl App {
     }
 
     fn cancel_modal(&mut self) {
+        let password_tab = match self.modal {
+            Some(Modal::PasswordEntry(id)) => Some(id),
+            _ => None,
+        };
         self.modal = None;
         self.focus = None;
+        if let Some(id) = password_tab {
+            self.remove_tab(id);
+            if let Some(active_id) = self.active_id
+                && self.tab(active_id).is_some_and(|tab| tab.password_required)
+            {
+                self.modal = Some(Modal::PasswordEntry(active_id));
+                self.focus = Some(TextTarget::PasswordInput(active_id));
+            }
+        }
     }
 
     fn continue_quit(&mut self) {
@@ -4504,6 +5257,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protected_pdf_prompt_accepts_retry_and_cancel_removes_the_pending_tab() {
+        let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
+        app.tabs
+            .push(DocumentTab::loading(81, PathBuf::from("sample.pdf")));
+        app.active_id = Some(81);
+
+        app.handle_worker_event(WorkerEvent::PasswordRequired { id: 81 });
+        assert_eq!(app.modal, Some(Modal::PasswordEntry(81)));
+        assert_eq!(app.focus, Some(TextTarget::PasswordInput(81)));
+        app.type_text("wrong password");
+        assert_eq!(app.tab(81).unwrap().password_input, "wrong password");
+
+        app.handle_action(Action::ConfirmPassword(81));
+        assert!(app.tab(81).unwrap().password_check_pending);
+        assert!(app.tab(81).unwrap().password_input.is_empty());
+        app.handle_worker_event(WorkerEvent::PasswordRejected { id: 81 });
+        assert!(app.tab(81).unwrap().password_rejected);
+        assert!(!app.tab(81).unwrap().password_check_pending);
+        assert_eq!(app.modal, Some(Modal::PasswordEntry(81)));
+
+        app.cancel_modal();
+        assert!(app.tab(81).is_none());
+        assert_eq!(app.active_id, None);
+    }
+
+    #[test]
     fn page_input_is_clamped_to_valid_document_page() {
         let mut tab = DocumentTab::loading(8, PathBuf::from("sample.pdf"));
         tab.info = Some(DocumentInfo {
@@ -4530,7 +5309,12 @@ mod tests {
                     rotation: 0,
                 },
             ],
+            bookmarks: Vec::new(),
             editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
         });
         tab.page_input = "999".to_string();
         let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
@@ -4571,7 +5355,12 @@ mod tests {
             title: "sample.pdf".to_string(),
             page_count: 3,
             pages: vec![geometry; 3],
+            bookmarks: Vec::new(),
             editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
         });
         tab.current_page = 1;
         let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
@@ -4600,6 +5389,87 @@ mod tests {
     }
 
     #[test]
+    fn undo_redo_controls_follow_document_history_state_on_compact_windows() {
+        let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
+        let geometry = crate::pdf::PageGeometry {
+            width: 612.0,
+            height: 792.0,
+            transform: [1.0, 0.0, 0.0, -1.0, 0.0, 792.0],
+            rotation: 0,
+        };
+        let mut tab = DocumentTab::loading(47, PathBuf::from("sample.pdf"));
+        tab.info = Some(DocumentInfo {
+            path: PathBuf::from("sample.pdf"),
+            title: "sample.pdf".to_string(),
+            page_count: 1,
+            pages: vec![geometry],
+            bookmarks: Vec::new(),
+            editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: true,
+            can_redo: false,
+        });
+        app.tabs.push(tab);
+        app.active_id = Some(47);
+        let mut canvas = Canvas::new(960, 940, 1.0, BG);
+        app.draw(&mut canvas, 1.0);
+        assert!(
+            app.hotspots
+                .iter()
+                .any(|hotspot| matches!(&hotspot.action, Action::Undo(47)))
+        );
+        assert!(
+            !app.hotspots
+                .iter()
+                .any(|hotspot| matches!(&hotspot.action, Action::Redo(47)))
+        );
+        let undo = app
+            .hotspots
+            .iter()
+            .find(|hotspot| matches!(&hotspot.action, Action::Undo(47)))
+            .unwrap();
+        assert!(undo.rect.x + undo.rect.width <= 960.0);
+    }
+
+    #[test]
+    fn fill_and_sign_panel_accepts_a_typed_name() {
+        let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
+        let geometry = crate::pdf::PageGeometry {
+            width: 612.0,
+            height: 792.0,
+            transform: [1.0, 0.0, 0.0, -1.0, 0.0, 792.0],
+            rotation: 0,
+        };
+        let mut tab = DocumentTab::loading(48, PathBuf::from("sample.pdf"));
+        tab.info = Some(DocumentInfo {
+            path: PathBuf::from("sample.pdf"),
+            title: "sample.pdf".to_string(),
+            page_count: 1,
+            pages: vec![geometry],
+            bookmarks: Vec::new(),
+            editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+        });
+        tab.tool = Tool::Signature;
+        app.tabs.push(tab);
+        app.active_id = Some(48);
+        let mut canvas = Canvas::new(1440, 940, 1.0, BG);
+        app.draw(&mut canvas, 1.0);
+        assert!(
+            app.hotspots
+                .iter()
+                .any(|hotspot| matches!(&hotspot.action, Action::FocusSignatureDraft(48)))
+        );
+        app.handle_action(Action::FocusSignatureDraft(48));
+        app.type_text("Ada Lovelace");
+        assert_eq!(app.tab(48).unwrap().signature_draft, "Ada Lovelace");
+    }
+
+    #[test]
     fn home_and_document_surfaces_draw_without_a_display_server() {
         let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
         let mut canvas = Canvas::new(1440, 940, 1.0, BG);
@@ -4617,7 +5487,12 @@ mod tests {
                 transform: [1.0, 0.0, 0.0, -1.0, 0.0, 792.0],
                 rotation: 0,
             }],
+            bookmarks: Vec::new(),
             editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
         });
         app.tabs.push(tab);
         app.active_id = Some(44);
@@ -4630,6 +5505,10 @@ mod tests {
         assert!(app.hotspots.iter().any(|hotspot| matches!(
             &hotspot.action,
             Action::ExportPageRange(id) if *id == 44
+        )));
+        assert!(app.hotspots.iter().any(|hotspot| matches!(
+            &hotspot.action,
+            Action::ExportDocumentText(id) if *id == 44
         )));
         assert!(!app.hotspots.iter().any(|hotspot| matches!(
             &hotspot.action,
@@ -4646,6 +5525,64 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_sidebar_switches_modes_and_jumps_to_outline_destinations() {
+        let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
+        let geometry = crate::pdf::PageGeometry {
+            width: 612.0,
+            height: 792.0,
+            transform: [1.0, 0.0, 0.0, -1.0, 0.0, 792.0],
+            rotation: 0,
+        };
+        let mut tab = DocumentTab::loading(72, PathBuf::from("sample.pdf"));
+        tab.info = Some(DocumentInfo {
+            path: PathBuf::from("sample.pdf"),
+            title: "sample.pdf".to_string(),
+            page_count: 3,
+            pages: vec![geometry; 3],
+            bookmarks: vec![
+                crate::pdf::Bookmark {
+                    title: "Introduction".to_string(),
+                    page: 0,
+                    depth: 0,
+                },
+                crate::pdf::Bookmark {
+                    title: "Results".to_string(),
+                    page: 2,
+                    depth: 1,
+                },
+            ],
+            editable: true,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+        });
+        app.tabs.push(tab);
+        app.active_id = Some(72);
+        let mut canvas = Canvas::new(1440, 940, 1.0, BG);
+        app.draw(&mut canvas, 1.0);
+        assert!(app.hotspots.iter().any(|hotspot| matches!(
+            &hotspot.action,
+            Action::SetSidebarMode(72, SidebarMode::Bookmarks)
+        )));
+
+        app.handle_action(Action::SetSidebarMode(72, SidebarMode::Bookmarks));
+        app.draw(&mut canvas, 1.0);
+        assert!(
+            app.hotspots
+                .iter()
+                .any(|hotspot| matches!(&hotspot.action, Action::JumpToPage(72, 0)))
+        );
+        assert!(
+            app.hotspots
+                .iter()
+                .any(|hotspot| matches!(&hotspot.action, Action::JumpToPage(72, 2)))
+        );
+        app.handle_action(Action::JumpToPage(72, 2));
+        assert_eq!(app.tab(72).unwrap().current_page, 2);
+    }
+
+    #[test]
     fn page_structure_events_keep_the_selection_and_finish_pending_actions() {
         let mut app = App::new(PdfWorker::start(|| {}), Vec::new());
         let geometry = crate::pdf::PageGeometry {
@@ -4659,7 +5596,12 @@ mod tests {
             title: "sample.pdf".to_string(),
             page_count,
             pages: vec![geometry; page_count],
+            bookmarks: Vec::new(),
             editable: true,
+            requires_save_as: false,
+            dirty: true,
+            can_undo: false,
+            can_redo: false,
         };
         let mut tab = DocumentTab::loading(46, PathBuf::from("sample.pdf"));
         tab.info = Some(make_info(3));
@@ -4741,7 +5683,19 @@ mod tests {
         assert!(!tab.page_operation_pending);
         assert!(tab.dirty);
 
-        app.tab_mut(46).unwrap().dirty = false;
+        let mut restored_saved_state = make_info(5);
+        restored_saved_state.dirty = false;
+        app.begin_page_operation(46);
+        app.handle_worker_event(WorkerEvent::Edited {
+            id: 46,
+            result: Ok(restored_saved_state),
+        });
+        assert!(!app.tab(46).unwrap().dirty);
+        assert_eq!(
+            app.notice.as_ref().map(|(message, _)| message.as_str()),
+            Some("Document matches its saved version")
+        );
+
         assert!(app.begin_page_operation(46));
         app.handle_worker_event(WorkerEvent::Edited {
             id: 46,
@@ -4783,7 +5737,12 @@ mod tests {
             title: "sample.pdf".to_string(),
             page_count: 1,
             pages: vec![geometry],
+            bookmarks: Vec::new(),
             editable: false,
+            requires_save_as: false,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
         });
         app.tabs.push(tab);
         app.active_id = Some(45);
@@ -4814,6 +5773,7 @@ mod tests {
                     | Action::ExportPagePdf(45)
                     | Action::ExportPageRange(45)
                     | Action::ExtractText(45)
+                    | Action::ExportDocumentText(45)
                     | Action::SaveExtractedText(45)
             )),
             "unexpected edit actions: {:?}",

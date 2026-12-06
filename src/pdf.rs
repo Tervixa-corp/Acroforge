@@ -6,14 +6,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
+use encoding_rs::WINDOWS_1252;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::{RenderCache, RenderSettings, render};
 use image::ImageEncoder;
 use lopdf::content::{Content, Operation};
+use lopdf::encryption::DecryptionError;
 use lopdf::{Dictionary, Document as LopdfDocument, Object};
+
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const MAX_HISTORY_STEPS: usize = 10;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageGeometry {
     pub width: f32,
@@ -22,13 +27,25 @@ pub struct PageGeometry {
     pub rotation: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub title: String,
+    pub page: usize,
+    pub depth: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct DocumentInfo {
     pub path: PathBuf,
     pub title: String,
     pub page_count: usize,
     pub pages: Vec<PageGeometry>,
+    pub bookmarks: Vec<Bookmark>,
     pub editable: bool,
+    pub requires_save_as: bool,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +64,12 @@ pub enum WorkerEvent {
     Opened {
         id: u64,
         result: Result<DocumentInfo, String>,
+    },
+    PasswordRequired {
+        id: u64,
+    },
+    PasswordRejected {
+        id: u64,
     },
     PageRendered {
         id: u64,
@@ -114,11 +137,15 @@ pub enum WorkerEvent {
     },
 }
 
-#[derive(Debug)]
 pub enum WorkerCommand {
     Open {
         id: u64,
         path: PathBuf,
+    },
+    OpenWithPassword {
+        id: u64,
+        path: PathBuf,
+        password: String,
     },
     Close {
         id: u64,
@@ -133,6 +160,12 @@ pub enum WorkerCommand {
     Save {
         id: u64,
         path: PathBuf,
+    },
+    Undo {
+        id: u64,
+    },
+    Redo {
+        id: u64,
     },
     RotatePage {
         id: u64,
@@ -178,6 +211,13 @@ pub enum WorkerCommand {
         page: usize,
         points: Vec<(f32, f32)>,
     },
+    AddSignature {
+        id: u64,
+        page: usize,
+        x: f32,
+        y: f32,
+        name: String,
+    },
     Search {
         id: u64,
         query: String,
@@ -205,6 +245,10 @@ pub enum WorkerCommand {
     },
     ExportText {
         text: String,
+        path: PathBuf,
+    },
+    ExportDocumentText {
+        id: u64,
         path: PathBuf,
     },
 }
@@ -250,12 +294,31 @@ impl PdfWorker {
     }
 }
 
+struct EditSnapshot {
+    document: LopdfDocument,
+    revision: u64,
+}
+
+#[derive(Debug)]
+enum OpenDocumentError {
+    PasswordRequired,
+    PasswordRejected,
+    Failed(String),
+}
+
 struct RuntimeDocument {
     path: PathBuf,
     title: String,
     pdf: Pdf,
     editable: Option<LopdfDocument>,
+    requires_save_as: bool,
     pages: Vec<PageGeometry>,
+    bookmarks: Vec<Bookmark>,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    revision: u64,
+    saved_revision: u64,
+    revision_clock: u64,
 }
 
 impl RuntimeDocument {
@@ -265,7 +328,12 @@ impl RuntimeDocument {
             title: self.title.clone(),
             page_count: self.pages.len(),
             pages: self.pages.clone(),
+            bookmarks: self.bookmarks.clone(),
             editable: self.editable.is_some(),
+            requires_save_as: self.requires_save_as,
+            dirty: self.revision != self.saved_revision,
+            can_undo: !self.undo_stack.is_empty(),
+            can_redo: !self.redo_stack.is_empty(),
         }
     }
 
@@ -273,17 +341,96 @@ impl RuntimeDocument {
         &mut self,
         operation: impl FnOnce(&mut LopdfDocument) -> Result<T, String>,
     ) -> Result<(T, DocumentInfo), String> {
-        let mut candidate = self
+        let original = self
             .editable
             .as_ref()
             .cloned()
             .ok_or_else(|| "This document is open in read-only mode.".to_string())?;
+        let mut candidate = original.clone();
         let value = operation(&mut candidate)?;
-        let (pdf, pages) = parse_editable_pdf(&mut candidate)?;
+        let (pdf, pages, bookmarks) = parse_editable_pdf(&mut candidate)?;
+        push_history(
+            &mut self.undo_stack,
+            EditSnapshot {
+                document: original,
+                revision: self.revision,
+            },
+        );
+        self.redo_stack.clear();
+        self.revision_clock = self.revision_clock.wrapping_add(1);
+        self.revision = self.revision_clock;
         self.editable = Some(candidate);
         self.pdf = pdf;
         self.pages = pages;
+        self.bookmarks = bookmarks;
         Ok((value, self.info()))
+    }
+
+    fn undo(&mut self) -> Result<DocumentInfo, String> {
+        self.restore_history(true)
+    }
+
+    fn redo(&mut self) -> Result<DocumentInfo, String> {
+        self.restore_history(false)
+    }
+
+    fn restore_history(&mut self, undo: bool) -> Result<DocumentInfo, String> {
+        let snapshot = if undo {
+            self.undo_stack.pop()
+        } else {
+            self.redo_stack.pop()
+        }
+        .ok_or_else(|| {
+            if undo {
+                "There is no PDF change to undo.".to_string()
+            } else {
+                "There is no PDF change to redo.".to_string()
+            }
+        })?;
+        let Some(current) = self.editable.take() else {
+            if undo {
+                self.undo_stack.push(snapshot);
+            } else {
+                self.redo_stack.push(snapshot);
+            }
+            return Err("This document is open in read-only mode.".to_string());
+        };
+        let current_revision = self.revision;
+        let EditSnapshot {
+            document: mut restored,
+            revision: restored_revision,
+        } = snapshot;
+        let (pdf, pages, bookmarks) = match parse_editable_pdf(&mut restored) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.editable = Some(current);
+                let snapshot = EditSnapshot {
+                    document: restored,
+                    revision: restored_revision,
+                };
+                if undo {
+                    self.undo_stack.push(snapshot);
+                } else {
+                    self.redo_stack.push(snapshot);
+                }
+                return Err(error);
+            }
+        };
+        let current = EditSnapshot {
+            document: current,
+            revision: current_revision,
+        };
+        if undo {
+            push_history(&mut self.redo_stack, current);
+        } else {
+            push_history(&mut self.undo_stack, current);
+        }
+        self.editable = Some(restored);
+        self.pdf = pdf;
+        self.pages = pages;
+        self.bookmarks = bookmarks;
+        self.revision = restored_revision;
+        Ok(self.info())
     }
 
     fn render_page(&self, page_index: usize, requested_scale: f32) -> Result<RenderedPage, String> {
@@ -324,7 +471,16 @@ impl RuntimeDocument {
     }
 }
 
-fn parse_editable_pdf(document: &mut LopdfDocument) -> Result<(Pdf, Vec<PageGeometry>), String> {
+fn push_history(stack: &mut Vec<EditSnapshot>, snapshot: EditSnapshot) {
+    if stack.len() == MAX_HISTORY_STEPS {
+        stack.remove(0);
+    }
+    stack.push(snapshot);
+}
+
+fn parse_editable_pdf(
+    document: &mut LopdfDocument,
+) -> Result<(Pdf, Vec<PageGeometry>, Vec<Bookmark>), String> {
     let mut bytes = Vec::new();
     document
         .save_to(&mut bytes)
@@ -336,7 +492,8 @@ fn parse_editable_pdf(document: &mut LopdfDocument) -> Result<(Pdf, Vec<PageGeom
     if pages.is_empty() {
         return Err("A PDF must keep at least one page.".to_string());
     }
-    Ok((pdf, pages))
+    let bookmarks = extract_bookmarks(document);
+    Ok((pdf, pages, bookmarks))
 }
 
 fn page_geometry(pdf: &Pdf) -> Vec<PageGeometry> {
@@ -360,32 +517,473 @@ fn page_geometry(pdf: &Pdf) -> Vec<PageGeometry> {
         .collect()
 }
 
-fn open_document(path: PathBuf) -> Result<RuntimeDocument, String> {
-    if !path.is_file() {
-        return Err(format!("The file does not exist: {}", path.display()));
+const MAX_BOOKMARKS: usize = 2_000;
+const MAX_BOOKMARK_DEPTH: usize = 64;
+const MAX_DESTINATION_TREE_NODES: usize = 512;
+
+fn extract_bookmarks(document: &LopdfDocument) -> Vec<Bookmark> {
+    let page_positions = document
+        .get_pages()
+        .values()
+        .copied()
+        .enumerate()
+        .map(|(page, id)| (id, page))
+        .collect::<HashMap<_, _>>();
+    let Some(outline_root) = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"Outlines").ok())
+        .and_then(|object| document.dereference(object).ok().map(|(_, object)| object))
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|dictionary| dictionary.get(b"First").ok())
+    else {
+        return Vec::new();
+    };
+
+    let mut bookmarks = Vec::new();
+    let mut visited = HashSet::new();
+    let mut destination_references = HashSet::new();
+    let mut destination_names = HashSet::new();
+    let mut remaining = MAX_BOOKMARKS;
+    collect_outline_items(
+        document,
+        outline_root,
+        0,
+        &page_positions,
+        &mut visited,
+        &mut destination_references,
+        &mut destination_names,
+        &mut remaining,
+        &mut bookmarks,
+    );
+    bookmarks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_outline_items(
+    document: &LopdfDocument,
+    first: &Object,
+    depth: usize,
+    page_positions: &HashMap<lopdf::ObjectId, usize>,
+    visited: &mut HashSet<lopdf::ObjectId>,
+    destination_references: &mut HashSet<lopdf::ObjectId>,
+    destination_names: &mut HashSet<Vec<u8>>,
+    remaining: &mut usize,
+    bookmarks: &mut Vec<Bookmark>,
+) {
+    if depth > MAX_BOOKMARK_DEPTH {
+        return;
     }
-    let bytes = fs::read(&path).map_err(|error| format!("Could not read the PDF: {error}"))?;
-    let pdf = Pdf::new(bytes.clone()).map_err(|_| {
-        "This PDF could not be opened. It may be invalid, encrypted, or password protected."
+    let mut current = Some(first.clone());
+    while let Some(object) = current {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let Ok((object_id, object)) = document.dereference(&object) else {
+            break;
+        };
+        if object_id.is_some_and(|id| !visited.insert(id)) {
+            break;
+        }
+        let Ok(item) = object.as_dict() else {
+            break;
+        };
+        let child = item.get(b"First").ok().cloned();
+        let next = item.get(b"Next").ok().cloned();
+        if let Some(title) = item
+            .get(b"Title")
+            .ok()
+            .and_then(|title| document.dereference(title).ok().map(|(_, title)| title))
+            .and_then(|title| title.as_str().ok())
+        {
+            let title = decode_pdf_text(title);
+            destination_references.clear();
+            destination_names.clear();
+            if !title.trim().is_empty()
+                && let Some(destination) = outline_destination(document, item)
+                && let Some(page) = destination_page(
+                    document,
+                    &destination,
+                    page_positions,
+                    destination_references,
+                    destination_names,
+                    0,
+                )
+            {
+                bookmarks.push(Bookmark { title, page, depth });
+            }
+        }
+        if let Some(child) = child {
+            collect_outline_items(
+                document,
+                &child,
+                depth + 1,
+                page_positions,
+                visited,
+                destination_references,
+                destination_names,
+                remaining,
+                bookmarks,
+            );
+        }
+        current = next;
+    }
+}
+
+fn outline_destination(document: &LopdfDocument, item: &Dictionary) -> Option<Object> {
+    if let Ok(destination) = item.get(b"Dest") {
+        return Some(destination.clone());
+    }
+    let action = item.get(b"A").ok()?;
+    let action = document.dereference(action).ok()?.1.as_dict().ok()?;
+    if action.get(b"S").and_then(Object::as_name).ok()? != b"GoTo" {
+        return None;
+    }
+    action.get(b"D").ok().cloned()
+}
+
+fn destination_page(
+    document: &LopdfDocument,
+    destination: &Object,
+    page_positions: &HashMap<lopdf::ObjectId, usize>,
+    visited_references: &mut HashSet<lopdf::ObjectId>,
+    visited_names: &mut HashSet<Vec<u8>>,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 16 {
+        return None;
+    }
+    match destination {
+        Object::Reference(id) => {
+            if let Some(page) = page_positions.get(id) {
+                return Some(*page);
+            }
+            if !visited_references.insert(*id) {
+                return None;
+            }
+            let object = document.get_object(*id).ok()?;
+            destination_page(
+                document,
+                object,
+                page_positions,
+                visited_references,
+                visited_names,
+                depth + 1,
+            )
+        }
+        Object::Array(destination) => destination.first().and_then(|page| {
+            destination_page(
+                document,
+                page,
+                page_positions,
+                visited_references,
+                visited_names,
+                depth + 1,
+            )
+        }),
+        Object::Integer(page) => usize::try_from(*page)
+            .ok()
+            .filter(|page| *page < page_positions.len()),
+        Object::Name(name) | Object::String(name, _) => {
+            if !visited_names.insert(name.to_vec()) {
+                return None;
+            }
+            let named_destination = lookup_named_destination(document, name)?;
+            destination_page(
+                document,
+                &named_destination,
+                page_positions,
+                visited_references,
+                visited_names,
+                depth + 1,
+            )
+        }
+        Object::Dictionary(dictionary) => dictionary.get(b"D").ok().and_then(|destination| {
+            destination_page(
+                document,
+                destination,
+                page_positions,
+                visited_references,
+                visited_names,
+                depth + 1,
+            )
+        }),
+        _ => None,
+    }
+}
+
+fn lookup_named_destination(document: &LopdfDocument, name: &[u8]) -> Option<Object> {
+    let catalog = document.catalog().ok()?;
+    if let Some(destination) = catalog
+        .get(b"Dests")
+        .ok()
+        .and_then(|object| document.dereference(object).ok().map(|(_, object)| object))
+        .and_then(|object| object.as_dict().ok())
+        .and_then(|dictionary| dictionary.get(name).ok())
+    {
+        return Some(destination.clone());
+    }
+
+    let names = catalog
+        .get(b"Names")
+        .ok()
+        .and_then(|object| document.dereference(object).ok().map(|(_, object)| object))?
+        .as_dict()
+        .ok()?;
+    let destinations = names.get(b"Dests").ok()?;
+    let mut visited = HashSet::new();
+    let mut remaining = MAX_DESTINATION_TREE_NODES;
+    find_named_destination_in_tree(document, destinations, name, &mut visited, &mut remaining)
+}
+
+fn find_named_destination_in_tree(
+    document: &LopdfDocument,
+    node: &Object,
+    name: &[u8],
+    visited: &mut HashSet<lopdf::ObjectId>,
+    remaining: &mut usize,
+) -> Option<Object> {
+    if *remaining == 0 {
+        return None;
+    }
+    *remaining -= 1;
+    let (object_id, node) = document.dereference(node).ok()?;
+    if object_id.is_some_and(|id| !visited.insert(id)) {
+        return None;
+    }
+    let dictionary = node.as_dict().ok()?;
+    if let Ok(entries) = dictionary.get(b"Names").and_then(Object::as_array) {
+        for pair in entries.chunks_exact(2) {
+            let matches = match &pair[0] {
+                Object::Name(key) | Object::String(key, _) => key.as_slice() == name,
+                _ => false,
+            };
+            if matches {
+                return Some(pair[1].clone());
+            }
+        }
+    }
+    if let Ok(children) = dictionary.get(b"Kids").and_then(Object::as_array) {
+        for child in children {
+            if let Some(destination) =
+                find_named_destination_in_tree(document, child, name, visited, remaining)
+            {
+                return Some(destination);
+            }
+        }
+    }
+    None
+}
+
+fn validate_legacy_encryption(document: &LopdfDocument) -> Result<(), String> {
+    let encryption = document.get_encrypted().map_err(|_| {
+        "The PDF has a malformed encryption dictionary that AcroForge cannot open safely."
             .to_string()
     })?;
-    if pdf.pages().is_empty() {
-        return Err("This PDF does not contain any pages.".to_string());
+    let filter = encryption
+        .get(b"Filter")
+        .and_then(Object::as_name)
+        .map_err(|_| "The PDF uses an unsupported encryption handler.".to_string())?;
+    let version = encryption
+        .get(b"V")
+        .and_then(Object::as_i64)
+        .map_err(|_| "The PDF uses an unsupported encryption version.".to_string())?;
+    let revision = encryption
+        .get(b"R")
+        .and_then(Object::as_i64)
+        .map_err(|_| "The PDF uses an unsupported encryption revision.".to_string())?;
+    if filter != b"Standard" || !(1..=2).contains(&version) || !(2..=3).contains(&revision) {
+        return Err(
+            "AcroForge supports only legacy RC4-protected PDFs; AES and other encryption methods are not supported."
+                .to_string(),
+        );
     }
-    let title = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("Untitled.pdf")
-        .to_string();
+    let key_length_bits = match encryption.get(b"Length") {
+        Ok(value) => value
+            .as_i64()
+            .map_err(|_| "The PDF has an invalid encryption key length.".to_string())?,
+        Err(_) => 40,
+    };
+    if !(40..=128).contains(&key_length_bits) || key_length_bits % 8 != 0 {
+        return Err("The PDF has an unsupported encryption key length.".to_string());
+    }
+    for (key, label) in [(b"O", "owner"), (b"U", "user")] {
+        let bytes = encryption
+            .get(key)
+            .and_then(Object::as_str)
+            .map_err(|_| format!("The PDF has an invalid {label} password entry."))?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "The PDF has an invalid {label} password entry and cannot be decrypted safely."
+            ));
+        }
+    }
+    if let Ok(info_id) = document.trailer.get(b"Info").and_then(Object::as_reference)
+        && let Ok(info) = document.get_dictionary(info_id)
+        && info
+            .iter()
+            .any(|(_, value)| matches!(value, Object::Stream(_)))
+    {
+        return Err("The PDF contains malformed encrypted metadata.".to_string());
+    }
+    Ok(())
+}
+
+fn legacy_password_bytes(password: &str) -> Result<Vec<u8>, String> {
+    let (bytes, _, had_errors) = WINDOWS_1252.encode(password);
+    if had_errors {
+        return Err("Legacy PDF passwords must use ASCII or Windows-1252 characters.".to_string());
+    }
+    Ok(bytes.into_owned())
+}
+
+fn decode_pdf_text(bytes: &[u8]) -> String {
+    if let Some(encoded) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let code_units = encoded
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
+        return char::decode_utf16(code_units)
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    if let Some(encoded) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let code_units = encoded
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        return char::decode_utf16(code_units)
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    WINDOWS_1252.decode(bytes).0.into_owned()
+}
+
+fn open_document(
+    path: PathBuf,
+    password: Option<&str>,
+) -> Result<RuntimeDocument, OpenDocumentError> {
+    if !path.is_file() {
+        return Err(OpenDocumentError::Failed(format!(
+            "The file does not exist: {}",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| OpenDocumentError::Failed(format!("Could not read the PDF: {error}")))?;
+    let mut editable = LopdfDocument::load_mem(&bytes).ok();
+    let parsed_as_encrypted = editable
+        .as_ref()
+        .is_some_and(|document| document.trailer.get(b"Encrypt").is_ok());
+    let encryption_marker_without_parse = editable.is_none() && contains_encrypt_marker(&bytes);
+    let encrypted = parsed_as_encrypted || encryption_marker_without_parse;
+
+    if encrypted {
+        let Some(password) = password else {
+            return Err(OpenDocumentError::PasswordRequired);
+        };
+        let Some(mut document) = editable.take() else {
+            return Err(OpenDocumentError::Failed(
+                "This encrypted PDF uses structures AcroForge cannot parse yet. Modern AES encryption and encrypted object streams are not supported.".to_string(),
+            ));
+        };
+        validate_legacy_encryption(&document).map_err(OpenDocumentError::Failed)?;
+        let password_bytes = legacy_password_bytes(password).map_err(OpenDocumentError::Failed)?;
+        match document.decrypt(&password_bytes) {
+            Ok(()) => {}
+            Err(lopdf::Error::Decryption(DecryptionError::IncorrectPassword)) => {
+                return Err(OpenDocumentError::PasswordRejected);
+            }
+            Err(error) => {
+                return Err(OpenDocumentError::Failed(format!(
+                    "AcroForge could not decrypt this PDF: {error}. It currently supports legacy RC4-protected PDFs only; AES-protected PDFs are not supported."
+                )));
+            }
+        }
+        let (pdf, pages, bookmarks) =
+            parse_editable_pdf(&mut document).map_err(OpenDocumentError::Failed)?;
+        let title = document_title(&path);
+        return Ok(RuntimeDocument {
+            path,
+            title,
+            pdf,
+            editable: Some(document),
+            requires_save_as: true,
+            pages,
+            bookmarks,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            revision: 0,
+            saved_revision: 0,
+            revision_clock: 0,
+        });
+    }
+
+    let pdf = Pdf::new(bytes).map_err(|_| {
+        OpenDocumentError::Failed(
+            "This PDF could not be opened. It may be invalid or use an unsupported encryption method."
+                .to_string(),
+        )
+    })?;
+    if pdf.pages().is_empty() {
+        return Err(OpenDocumentError::Failed(
+            "This PDF does not contain any pages.".to_string(),
+        ));
+    }
+    let title = document_title(&path);
     let pages = page_geometry(&pdf);
-    let editable = LopdfDocument::load_mem(&bytes).ok();
+    let bookmarks = editable.as_ref().map(extract_bookmarks).unwrap_or_default();
     Ok(RuntimeDocument {
         path,
         title,
         pdf,
         editable,
+        requires_save_as: false,
         pages,
+        bookmarks,
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
+        revision: 0,
+        saved_revision: 0,
+        revision_clock: 0,
     })
+}
+
+fn document_title(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Untitled.pdf")
+        .to_string()
+}
+
+fn contains_encrypt_marker(bytes: &[u8]) -> bool {
+    let trailer_region = &bytes[bytes.len().saturating_sub(1024 * 1024)..];
+    trailer_region
+        .windows(b"/Encrypt".len())
+        .any(|window| window == b"/Encrypt")
+}
+
+fn open_document_for_worker(
+    id: u64,
+    path: PathBuf,
+    password: Option<&str>,
+    documents: &mut HashMap<u64, RuntimeDocument>,
+) -> WorkerEvent {
+    match open_document(path, password) {
+        Ok(document) => {
+            let info = document.info();
+            documents.insert(id, document);
+            WorkerEvent::Opened {
+                id,
+                result: Ok(info),
+            }
+        }
+        Err(OpenDocumentError::PasswordRequired) => WorkerEvent::PasswordRequired { id },
+        Err(OpenDocumentError::PasswordRejected) => WorkerEvent::PasswordRejected { id },
+        Err(OpenDocumentError::Failed(error)) => WorkerEvent::Opened {
+            id,
+            result: Err(error),
+        },
+    }
 }
 
 fn handle_command(
@@ -394,13 +992,14 @@ fn handle_command(
 ) -> Option<WorkerEvent> {
     match command {
         WorkerCommand::Open { id, path } => {
-            let result = open_document(path).map(|document| {
-                let info = document.info();
-                documents.insert(id, document);
-                info
-            });
-            Some(WorkerEvent::Opened { id, result })
+            Some(open_document_for_worker(id, path, None, documents))
         }
+        WorkerCommand::OpenWithPassword { id, path, password } => Some(open_document_for_worker(
+            id,
+            path,
+            Some(&password),
+            documents,
+        )),
         WorkerCommand::Close { id } => {
             documents.remove(&id);
             None
@@ -429,19 +1028,38 @@ fn handle_command(
                 .get_mut(&id)
                 .ok_or_else(|| "The document is no longer open.".to_string())
                 .and_then(|document| {
+                    if document.requires_save_as && same_file_path(&document.path, &path) {
+                        return Err("To preserve the original password-protected PDF, save its decrypted copy to a different path. The copy will not retain password protection.".to_string());
+                    }
                     let Some(editable) = document.editable.as_mut() else {
                         return Err("This document is open in read-only mode.".to_string());
                     };
                     save_pdf_atomically(editable, &path)?;
+                    document.requires_save_as = false;
                     document.path = path.clone();
                     document.title = path
                         .file_name()
                         .and_then(|name| name.to_str())
                         .unwrap_or("Untitled.pdf")
                         .to_string();
+                    document.saved_revision = document.revision;
                     Ok(())
                 });
             Some(WorkerEvent::Saved { id, path, result })
+        }
+        WorkerCommand::Undo { id } => {
+            let result = documents
+                .get_mut(&id)
+                .ok_or_else(|| "The document is no longer open.".to_string())
+                .and_then(RuntimeDocument::undo);
+            Some(WorkerEvent::Edited { id, result })
+        }
+        WorkerCommand::Redo { id } => {
+            let result = documents
+                .get_mut(&id)
+                .ok_or_else(|| "The document is no longer open.".to_string())
+                .and_then(RuntimeDocument::redo);
+            Some(WorkerEvent::Edited { id, result })
         }
         WorkerCommand::RotatePage { id, page, degrees } => {
             let result = documents
@@ -666,6 +1284,29 @@ fn handle_command(
                 });
             Some(WorkerEvent::Edited { id, result })
         }
+        WorkerCommand::AddSignature {
+            id,
+            page,
+            x,
+            y,
+            name,
+        } => {
+            let result = documents
+                .get_mut(&id)
+                .ok_or_else(|| "The document is no longer open.".to_string())
+                .and_then(|document| {
+                    let geometry = *document
+                        .pages
+                        .get(page)
+                        .ok_or_else(|| "That page could not be found.".to_string())?;
+                    let (_, info) = document.edit_transaction(|editable| {
+                        add_signature(editable, page, geometry, x, y, &name)?;
+                        Ok(())
+                    })?;
+                    Ok(info)
+                });
+            Some(WorkerEvent::Edited { id, result })
+        }
         WorkerCommand::Search { id, query } => {
             let pages = if query.trim().is_empty() {
                 Vec::new()
@@ -763,6 +1404,26 @@ fn handle_command(
         }
         WorkerCommand::ExportText { text, path } => {
             let result = atomic_write_bytes(&path, text.as_bytes());
+            Some(WorkerEvent::TextExported { path, result })
+        }
+        WorkerCommand::ExportDocumentText { id, path } => {
+            let result = documents
+                .get(&id)
+                .ok_or_else(|| "The document is no longer open.".to_string())
+                .and_then(|document| {
+                    let Some(editable) = document.editable.as_ref() else {
+                        return Err(
+                            "Text export is unavailable for this read-only document.".to_string()
+                        );
+                    };
+                    if same_file_path(&document.path, &path) {
+                        return Err(
+                            "Choose a text-file destination so the source PDF is not replaced."
+                                .to_string(),
+                        );
+                    }
+                    export_document_text(editable, &path)
+                });
             Some(WorkerEvent::TextExported { path, result })
         }
     }
@@ -1366,6 +2027,34 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+fn export_document_text(document: &LopdfDocument, path: &Path) -> Result<(), String> {
+    let page_count = document.get_pages().len();
+    if page_count == 0 {
+        return Err("This PDF does not contain any pages.".to_string());
+    }
+    atomic_replace_with(path, |writer| {
+        for page in 1..=page_count {
+            let page_number = u32::try_from(page)
+                .map_err(|_| "This PDF has too many pages to export as text.".to_string())?;
+            let text = document
+                .extract_text(&[page_number])
+                .map_err(|error| format!("Could not extract text from page {page}: {error}"))?;
+            if page > 1 {
+                writer
+                    .write_all(b"\n\n")
+                    .map_err(|error| format!("Could not write the page separator: {error}"))?;
+            }
+            writeln!(writer, "--- Page {page} ---")
+                .map_err(|error| format!("Could not write the page heading: {error}"))?;
+            writer
+                .write_all(text.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .map_err(|error| format!("Could not write extracted page text: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
 fn atomic_replace_with(
     path: &Path,
     write_content: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
@@ -1730,6 +2419,136 @@ fn add_ink(
         .map_err(|error| format!("Could not add the ink stroke to the page: {error}"))
 }
 
+fn add_signature(
+    document: &mut LopdfDocument,
+    page: usize,
+    geometry: PageGeometry,
+    x: f32,
+    y: f32,
+    name: &str,
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Type a name before placing a signature.".to_string());
+    }
+    if name.chars().count() > 80 {
+        return Err("A typed signature can contain at most 80 characters.".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err("A typed signature must fit on one line.".to_string());
+    }
+    if !x.is_finite()
+        || !y.is_finite()
+        || !geometry.width.is_finite()
+        || !geometry.height.is_finite()
+        || geometry.width <= 0.0
+        || geometry.height <= 0.0
+    {
+        return Err("The page position is invalid.".to_string());
+    }
+    let (encoded_name, _, had_encoding_errors) = WINDOWS_1252.encode(name);
+    if had_encoding_errors {
+        return Err(
+            "Typed signatures currently support Windows-1252 characters only. Use the pen tool for other scripts."
+                .to_string(),
+        );
+    }
+    let encoded_name = encoded_name.into_owned();
+    let font_size = 26.0f32;
+    let estimated_width = encoded_name.len() as f32 * font_size * 0.56;
+    let available_width = (geometry.width - 24.0).max(12.0);
+    let font_size =
+        (font_size * (available_width / estimated_width.max(1.0)).min(1.0)).clamp(9.0, 26.0);
+    let signature_width = (encoded_name.len() as f32 * font_size * 0.56).min(available_width);
+    let visual_x =
+        (x * geometry.width).clamp(12.0, (geometry.width - signature_width - 12.0).max(12.0));
+    let visual_y = (y * geometry.height + font_size * 1.1).clamp(
+        font_size * 1.1,
+        (geometry.height - 10.0).max(font_size * 1.1),
+    );
+    let (pdf_x, pdf_y) = inverse_transform(geometry.transform, visual_x, visual_y)?;
+    let [a, b, c, d, _, _] = geometry.transform;
+    let determinant = a * d - b * c;
+    if determinant.abs() < f64::EPSILON {
+        return Err("The page has an invalid display transform.".to_string());
+    }
+
+    let page_id = page_id(document, page)?;
+    let inherited_resources = effective_page_attributes(document, page_id)?
+        .into_iter()
+        .find(|(key, _)| key.as_slice() == b"Resources")
+        .map(|(_, value)| value);
+    let mut resources = match inherited_resources {
+        Some(Object::Dictionary(dictionary)) => dictionary,
+        Some(Object::Reference(id)) => document
+            .get_dictionary(id)
+            .map_err(|error| format!("Could not read page fonts: {error}"))?
+            .clone(),
+        Some(_) => return Err("The page contains unsupported resource data.".to_string()),
+        None => Dictionary::new(),
+    };
+    let font_resources = resources.get(b"Font").ok().cloned();
+    let mut fonts = match font_resources {
+        Some(Object::Dictionary(dictionary)) => dictionary,
+        Some(Object::Reference(id)) => document
+            .get_dictionary(id)
+            .map_err(|error| format!("Could not read page fonts: {error}"))?
+            .clone(),
+        Some(_) => return Err("The page contains unsupported font resources.".to_string()),
+        None => Dictionary::new(),
+    };
+    let mut font_name = b"AFSig".to_vec();
+    let mut suffix = 1usize;
+    while fonts.has(&font_name) {
+        font_name = format!("AFSig{suffix}").into_bytes();
+        suffix += 1;
+    }
+    let mut font = Dictionary::new();
+    font.set("Type", "Font");
+    font.set("Subtype", "Type1");
+    font.set("BaseFont", "Helvetica");
+    font.set("Encoding", "WinAnsiEncoding");
+    let font_id = document.add_object(Object::Dictionary(font));
+    fonts.set(font_name.clone(), Object::Reference(font_id));
+    resources.set("Font", Object::Dictionary(fonts));
+    document
+        .get_dictionary_mut(page_id)
+        .map_err(|error| format!("Could not prepare the signature page: {error}"))?
+        .set("Resources", Object::Dictionary(resources));
+
+    let inverse_scale = 1.0 / determinant;
+    let content = Content {
+        operations: vec![
+            Operation::new("q", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new(
+                "rg",
+                vec![Object::Real(0.16), Object::Real(0.32), Object::Real(0.9)],
+            ),
+            Operation::new("Tf", vec![Object::Name(font_name), Object::Real(font_size)]),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real((d * inverse_scale) as f32),
+                    Object::Real((-b * inverse_scale) as f32),
+                    Object::Real((c * inverse_scale) as f32),
+                    Object::Real((-a * inverse_scale) as f32),
+                    Object::Real(pdf_x as f32),
+                    Object::Real(pdf_y as f32),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::string_literal(encoded_name)]),
+            Operation::new("ET", vec![]),
+            Operation::new("Q", vec![]),
+        ],
+    }
+    .encode()
+    .map_err(|error| format!("Could not encode the typed signature: {error}"))?;
+    document
+        .add_page_contents(page_id, content)
+        .map_err(|error| format!("Could not place the typed signature: {error}"))
+}
+
 fn base_annotation(subtype: &str, rect: [f64; 4], contents: &str) -> Dictionary {
     let mut annotation = Dictionary::new();
     annotation.set("Type", "Annot");
@@ -1926,23 +2745,345 @@ mod tests {
         document
     }
 
+    fn fixture_pdf_with_rotation(rotation: i64) -> LopdfDocument {
+        let mut document = fixture_pdf();
+        let page_id = document.get_pages().get(&1).copied().unwrap();
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Rotate", rotation);
+        document
+    }
+
+    fn fixture_pdf_with_bookmarks() -> LopdfDocument {
+        let mut document = fixture_pdf_with_pages(3);
+        let page_ids = document.get_pages().values().copied().collect::<Vec<_>>();
+        let chapter_id = document.new_object_id();
+        let section_id = document.new_object_id();
+        let chapter_two_id = document.new_object_id();
+        let appendix_id = document.new_object_id();
+
+        document.objects.insert(
+            chapter_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Chapter 1".to_string()),
+                "Dest" => vec![Object::Reference(page_ids[0]), Object::Name(b"Fit".to_vec())],
+                "First" => Object::Reference(section_id),
+                "Next" => Object::Reference(chapter_two_id),
+            }),
+        );
+        document.objects.insert(
+            section_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Overview".to_string()),
+                "Dest" => vec![Object::Reference(page_ids[1]), Object::Name(b"Fit".to_vec())],
+            }),
+        );
+        document.objects.insert(
+            chapter_two_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Chapter 2".to_string()),
+                "A" => dictionary! {
+                    "S" => "GoTo",
+                    "D" => Object::Name(b"chapter-two".to_vec()),
+                },
+                "Next" => Object::Reference(appendix_id),
+            }),
+        );
+        let mut unicode_title = vec![0xfe, 0xff];
+        unicode_title.extend("Appendix Ω".encode_utf16().flat_map(u16::to_be_bytes));
+        document.objects.insert(
+            appendix_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::String(unicode_title, lopdf::StringFormat::Hexadecimal),
+                "A" => dictionary! {
+                    "S" => "GoTo",
+                    "D" => Object::Name(b"appendix".to_vec()),
+                },
+            }),
+        );
+        let outline_root_id = document.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => Object::Reference(chapter_id),
+            "Last" => Object::Reference(appendix_id),
+            "Count" => 4,
+        });
+        let named_destinations_id = document.add_object(dictionary! {
+            "chapter-two" => vec![Object::Reference(page_ids[1]), Object::Name(b"Fit".to_vec())],
+        });
+        let name_tree_id = document.add_object(dictionary! {
+            "Names" => vec![
+                Object::string_literal("appendix".to_string()),
+                Object::Array(vec![
+                    Object::Reference(page_ids[2]),
+                    Object::Name(b"Fit".to_vec()),
+                ]),
+            ],
+        });
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("Outlines", outline_root_id);
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("Dests", named_destinations_id);
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("Names", dictionary! { "Dests" => name_tree_id });
+        document
+    }
+
     fn runtime_from_document(mut editable: LopdfDocument) -> RuntimeDocument {
         let mut bytes = Vec::new();
         editable
             .save_to(&mut bytes)
             .expect("fixture PDF should save");
         let pdf = Pdf::new(bytes).expect("Hayro should parse the fixture");
+        let pages = page_geometry(&pdf);
+        let bookmarks = extract_bookmarks(&editable);
         RuntimeDocument {
             path: PathBuf::from("sample.pdf"),
             title: "sample.pdf".to_string(),
-            pages: page_geometry(&pdf),
+            pages,
             pdf,
             editable: Some(editable),
+            requires_save_as: false,
+            bookmarks,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            revision: 0,
+            saved_revision: 0,
+            revision_clock: 0,
         }
     }
 
     fn open_fixture() -> RuntimeDocument {
         runtime_from_document(fixture_pdf())
+    }
+
+    fn rc4(key: &[u8], input: &[u8]) -> Vec<u8> {
+        let mut state: Vec<u8> = (0..=u8::MAX).collect();
+        let mut j = 0usize;
+        for i in 0..state.len() {
+            j = (j + usize::from(state[i]) + usize::from(key[i % key.len()])) & 0xff;
+            state.swap(i, j);
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        input
+            .iter()
+            .map(|byte| {
+                i = (i + 1) & 0xff;
+                j = (j + usize::from(state[i])) & 0xff;
+                state.swap(i, j);
+                let key_byte = state[(usize::from(state[i]) + usize::from(state[j])) & 0xff];
+                *byte ^ key_byte
+            })
+            .collect()
+    }
+
+    fn encrypted_fixture_pdf(password: &str) -> Vec<u8> {
+        const PASSWORD_PADDING: [u8; 32] = [
+            0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA,
+            0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE,
+            0x64, 0x53, 0x69, 0x7A,
+        ];
+        let mut document = fixture_pdf();
+        let encryption_id = document.add_object(dictionary! {
+            "Filter" => "Standard",
+            "V" => 1,
+            "R" => 2,
+            "O" => Object::String(vec![0; 32], lopdf::StringFormat::Hexadecimal),
+            "U" => Object::String(vec![0; 32], lopdf::StringFormat::Hexadecimal),
+            "P" => -4,
+        });
+        let file_id = b"acroforge-test-id".to_vec();
+        document.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::String(file_id.clone(), lopdf::StringFormat::Hexadecimal),
+                Object::String(file_id, lopdf::StringFormat::Hexadecimal),
+            ]),
+        );
+        document.trailer.set("Encrypt", encryption_id);
+        let key = lopdf::encryption::get_encryption_key(&document, password, false)
+            .expect("fixture encryption key should be derivable");
+        if let Object::Dictionary(dictionary) = document.objects.get_mut(&encryption_id).unwrap() {
+            dictionary.set(
+                "U",
+                Object::String(
+                    rc4(&key, &PASSWORD_PADDING),
+                    lopdf::StringFormat::Hexadecimal,
+                ),
+            );
+        }
+        for (object_id, object) in &mut document.objects {
+            if *object_id == encryption_id
+                || !matches!(object, Object::String(..) | Object::Stream(..))
+            {
+                continue;
+            }
+            let ciphertext = lopdf::encryption::decrypt_object(&key, *object_id, object)
+                .expect("fixture string or stream should encrypt");
+            match object {
+                Object::String(content, _) => *content = ciphertext,
+                Object::Stream(stream) => stream.set_content(ciphertext),
+                _ => unreachable!(),
+            }
+        }
+        let mut bytes = Vec::new();
+        document
+            .save_to(&mut bytes)
+            .expect("encrypted fixture should save");
+        bytes
+    }
+
+    #[test]
+    fn legacy_encrypted_pdfs_prompt_for_password_and_open_after_decryption() {
+        let path = std::env::temp_dir().join(format!(
+            "acroforge-encrypted-open-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, encrypted_fixture_pdf("secret"))
+            .expect("encrypted fixture should be written");
+
+        assert!(matches!(
+            open_document(path.clone(), None),
+            Err(OpenDocumentError::PasswordRequired)
+        ));
+        assert!(matches!(
+            open_document(path.clone(), Some("wrong")),
+            Err(OpenDocumentError::PasswordRejected)
+        ));
+        let opened = open_document(path.clone(), Some("secret"))
+            .expect("the correct password should open the fixture");
+        assert_eq!(opened.pages.len(), 1);
+        assert!(
+            opened
+                .editable
+                .as_ref()
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap()
+                .contains("AcroForge sample document page 1")
+        );
+        assert!(opened.requires_save_as);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_passwords_use_windows_1252_and_reject_unrepresentable_characters() {
+        assert_eq!(legacy_password_bytes("café").unwrap(), b"caf\xe9");
+        assert!(legacy_password_bytes("🔒").is_err());
+    }
+
+    #[test]
+    fn extracts_nested_bookmarks_and_resolves_named_destinations() {
+        let bookmarks = extract_bookmarks(&fixture_pdf_with_bookmarks());
+        assert_eq!(
+            bookmarks,
+            vec![
+                Bookmark {
+                    title: "Chapter 1".to_string(),
+                    page: 0,
+                    depth: 0,
+                },
+                Bookmark {
+                    title: "Overview".to_string(),
+                    page: 1,
+                    depth: 1,
+                },
+                Bookmark {
+                    title: "Chapter 2".to_string(),
+                    page: 1,
+                    depth: 0,
+                },
+                Bookmark {
+                    title: "Appendix Ω".to_string(),
+                    page: 2,
+                    depth: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn cyclic_bookmark_chains_are_bounded_and_do_not_duplicate_entries() {
+        let mut document = fixture_pdf();
+        let page_id = document.get_pages().get(&1).copied().unwrap();
+        let item_id = document.new_object_id();
+        document.objects.insert(
+            item_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Safe entry".to_string()),
+                "Dest" => vec![Object::Reference(page_id), Object::Name(b"Fit".to_vec())],
+                "First" => Object::Reference(item_id),
+                "Next" => Object::Reference(item_id),
+            }),
+        );
+        let root_id = document.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => Object::Reference(item_id),
+        });
+        document.catalog_mut().unwrap().set("Outlines", root_id);
+
+        assert_eq!(
+            extract_bookmarks(&document),
+            vec![Bookmark {
+                title: "Safe entry".to_string(),
+                page: 0,
+                depth: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn bookmarks_follow_page_reordering_and_undo() {
+        let mut documents = HashMap::new();
+        documents.insert(73, runtime_from_document(fixture_pdf_with_bookmarks()));
+
+        let event = handle_command(
+            WorkerCommand::MovePage {
+                id: 73,
+                from: 0,
+                to: 2,
+            },
+            &mut documents,
+        )
+        .unwrap();
+        let WorkerEvent::PageMoved {
+            result: Ok(info), ..
+        } = event
+        else {
+            panic!("expected the page move and updated bookmark state");
+        };
+        assert_eq!(
+            info.bookmarks
+                .iter()
+                .map(|bookmark| bookmark.page)
+                .collect::<Vec<_>>(),
+            vec![2, 0, 0, 1]
+        );
+
+        let event = handle_command(WorkerCommand::Undo { id: 73 }, &mut documents).unwrap();
+        let WorkerEvent::Edited {
+            result: Ok(info), ..
+        } = event
+        else {
+            panic!("expected undo to restore the bookmark destinations");
+        };
+        assert_eq!(
+            info.bookmarks
+                .iter()
+                .map(|bookmark| bookmark.page)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 1, 2]
+        );
     }
 
     #[test]
@@ -1986,6 +3127,263 @@ mod tests {
         });
         assert!(refresh_error.is_err());
         assert_eq!(document.pages.len(), 2);
+        assert_eq!(
+            document
+                .editable
+                .as_ref()
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap(),
+            original_text
+        );
+    }
+
+    #[test]
+    fn edit_history_restores_changes_and_discards_stale_redo_steps() {
+        let mut document = runtime_from_document(fixture_pdf_with_pages(2));
+        assert!(!document.info().can_undo);
+        assert!(!document.info().can_redo);
+        assert!(!document.info().dirty);
+
+        let (_, info) = document
+            .edit_transaction(|editable| {
+                insert_blank_page(editable, 1)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(info.page_count, 3);
+        assert!(info.can_undo);
+        assert!(!info.can_redo);
+        assert!(info.dirty);
+
+        let info = document.undo().unwrap();
+        assert_eq!(info.page_count, 2);
+        assert!(!info.can_undo);
+        assert!(info.can_redo);
+        assert!(!info.dirty);
+
+        let info = document.redo().unwrap();
+        assert_eq!(info.page_count, 3);
+        assert!(info.can_undo);
+        assert!(!info.can_redo);
+        assert!(info.dirty);
+
+        let info = document.undo().unwrap();
+        assert_eq!(info.page_count, 2);
+        assert!(!info.dirty);
+        let geometry = document.pages[0];
+        let (_, info) = document
+            .edit_transaction(|editable| {
+                add_note(editable, 0, geometry, 0.25, 0.25, "A fresh change")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(info.can_undo);
+        assert!(!info.can_redo);
+    }
+
+    #[test]
+    fn saving_and_redoing_track_the_saved_revision() {
+        let mut documents = HashMap::new();
+        documents.insert(59, open_fixture());
+        let edit = handle_command(
+            WorkerCommand::AddNote {
+                id: 59,
+                page: 0,
+                x: 0.25,
+                y: 0.3,
+                contents: "Saved state".to_string(),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(edit, WorkerEvent::Edited { result: Ok(_), .. }));
+        assert!(documents.get(&59).unwrap().info().dirty);
+
+        let path = std::env::temp_dir().join(format!(
+            "acroforge-history-save-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let saved = handle_command(
+            WorkerCommand::Save {
+                id: 59,
+                path: path.clone(),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(saved, WorkerEvent::Saved { result: Ok(()), .. }));
+        assert!(!documents.get(&59).unwrap().info().dirty);
+
+        let undone = handle_command(WorkerCommand::Undo { id: 59 }, &mut documents).unwrap();
+        let WorkerEvent::Edited {
+            result: Ok(info), ..
+        } = undone
+        else {
+            panic!("undo should return the restored document state");
+        };
+        assert!(info.dirty);
+        let redone = handle_command(WorkerCommand::Redo { id: 59 }, &mut documents).unwrap();
+        let WorkerEvent::Edited {
+            result: Ok(info), ..
+        } = redone
+        else {
+            panic!("redo should return the restored document state");
+        };
+        assert!(!info.dirty);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn edit_history_is_bounded_to_ten_snapshots() {
+        let mut document = open_fixture();
+        let geometry = document.pages[0];
+        for revision in 0..=MAX_HISTORY_STEPS {
+            document
+                .edit_transaction(|editable| {
+                    add_note(
+                        editable,
+                        0,
+                        geometry,
+                        0.2,
+                        0.2,
+                        &format!("Revision {revision}"),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        assert_eq!(document.undo_stack.len(), MAX_HISTORY_STEPS);
+        for _ in 0..MAX_HISTORY_STEPS {
+            document.undo().unwrap();
+        }
+        assert!(!document.info().can_undo);
+        let page_id = page_id(document.editable.as_ref().unwrap(), 0).unwrap();
+        let annotations = document
+            .editable
+            .as_ref()
+            .unwrap()
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(annotations.len(), 1);
+    }
+
+    #[test]
+    fn typed_signature_stays_horizontal_on_rotated_pages() {
+        for rotation in [90, 180, 270] {
+            let mut document = runtime_from_document(fixture_pdf_with_rotation(rotation));
+            let geometry = document.pages[0];
+            assert_eq!(geometry.rotation, rotation as i32);
+            let before = document.render_page(0, 0.45).unwrap();
+            let (_, info) = document
+                .edit_transaction(|editable| {
+                    add_signature(editable, 0, geometry, 0.3, 0.58, "Ada Lovelace")?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(info.can_undo);
+            let after = document.render_page(0, 0.45).unwrap();
+            assert_eq!((before.width, before.height), (after.width, after.height));
+
+            let mut min_x = after.width;
+            let mut max_x = 0;
+            let mut min_y = after.height;
+            let mut max_y = 0;
+            let mut changed_pixels = 0;
+            for (index, (old, new)) in before.pixels.iter().zip(&after.pixels).enumerate() {
+                if old != new {
+                    let x = index as u32 % after.width;
+                    let y = index as u32 / after.width;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    changed_pixels += 1;
+                }
+            }
+            let changed_width = max_x.saturating_sub(min_x) + 1;
+            let changed_height = max_y.saturating_sub(min_y) + 1;
+            assert!(changed_pixels > 20, "no visible signature at {rotation}°");
+            assert!(
+                changed_width > changed_height * 2,
+                "signature should remain horizontal at {rotation}°; changed bounds: {changed_width}×{changed_height}"
+            );
+            let text = document
+                .editable
+                .as_ref()
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap();
+            assert!(text.contains("Ada Lovelace"));
+        }
+    }
+
+    #[test]
+    fn typed_signature_is_visible_and_preserves_inherited_page_resources() {
+        let mut document = runtime_from_document(fixture_pdf_with_nested_pages());
+        let before = document.render_page(0, 0.5).unwrap();
+        let geometry = document.pages[0];
+        let (_, info) = document
+            .edit_transaction(|editable| {
+                add_signature(editable, 0, geometry, 0.24, 0.52, "Zoë Brontë")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(info.can_undo);
+        let after = document.render_page(0, 0.5).unwrap();
+        assert_ne!(before.pixels, after.pixels);
+        let text = document
+            .editable
+            .as_ref()
+            .unwrap()
+            .extract_text(&[1])
+            .unwrap();
+        assert!(
+            text.contains("Zoë Brontë"),
+            "unexpected extracted text: {text:?}"
+        );
+
+        let page_id = page_id(document.editable.as_ref().unwrap(), 0).unwrap();
+        let resources = document
+            .editable
+            .as_ref()
+            .unwrap()
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+        assert!(fonts.has(b"F1"));
+        assert!(fonts.has(b"AFSig"));
+    }
+
+    #[test]
+    fn unsupported_signature_characters_fail_without_mutating_the_document() {
+        let mut document = open_fixture();
+        let original_text = document
+            .editable
+            .as_ref()
+            .unwrap()
+            .extract_text(&[1])
+            .unwrap();
+        let geometry = document.pages[0];
+        let result = document.edit_transaction(|editable| {
+            add_signature(editable, 0, geometry, 0.2, 0.5, "AcroForge \u{1f680}")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!document.info().can_undo);
         assert_eq!(
             document
                 .editable
@@ -2339,6 +3737,94 @@ mod tests {
     }
 
     #[test]
+    fn all_page_text_export_preserves_page_order_and_protects_the_source() {
+        let path = std::env::temp_dir().join(format!(
+            "acroforge-all-text-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut documents = HashMap::new();
+        documents.insert(74, runtime_from_document(fixture_pdf_with_pages(2)));
+
+        let event = handle_command(
+            WorkerCommand::ExportDocumentText {
+                id: 74,
+                path: path.clone(),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            WorkerEvent::TextExported { result: Ok(()), .. }
+        ));
+        let text = fs::read_to_string(&path).unwrap();
+        let first_page = text.find("--- Page 1 ---").unwrap();
+        let second_page = text.find("--- Page 2 ---").unwrap();
+        assert!(first_page < second_page);
+        assert!(text.contains("page 1"));
+        assert!(text.contains("page 2"));
+
+        let refused = handle_command(
+            WorkerCommand::ExportDocumentText {
+                id: 74,
+                path: PathBuf::from("sample.pdf"),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(
+            refused,
+            WorkerEvent::TextExported { result: Err(_), .. }
+        ));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decrypted_protected_pdf_requires_a_new_path_until_saved_as() {
+        let mut protected = open_fixture();
+        protected.requires_save_as = true;
+        let original_path = protected.path.clone();
+        let mut documents = HashMap::new();
+        documents.insert(99, protected);
+
+        let refused = handle_command(
+            WorkerCommand::Save {
+                id: 99,
+                path: original_path,
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(refused, WorkerEvent::Saved { result: Err(_), .. }));
+        assert!(documents.get(&99).unwrap().info().requires_save_as);
+
+        let copy_path = std::env::temp_dir().join(format!(
+            "acroforge-decrypted-copy-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let saved = handle_command(
+            WorkerCommand::Save {
+                id: 99,
+                path: copy_path.clone(),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(saved, WorkerEvent::Saved { result: Ok(()), .. }));
+        assert!(!documents.get(&99).unwrap().info().requires_save_as);
+        assert!(!LopdfDocument::load(&copy_path).unwrap().is_encrypted());
+        fs::remove_file(copy_path).unwrap();
+    }
+
+    #[test]
     fn saving_a_pdf_atomically_replaces_an_existing_output() {
         let path = std::env::temp_dir().join(format!(
             "acroforge-save-{}-{}.pdf",
@@ -2383,7 +3869,7 @@ mod tests {
         source.save_to(&mut bytes).unwrap();
         fs::write(&path, &bytes).unwrap();
         let mut documents = HashMap::new();
-        documents.insert(21, open_document(path.clone()).unwrap());
+        documents.insert(21, open_document(path.clone(), None).unwrap());
 
         let event = handle_command(
             WorkerCommand::ExportPagePdf {
@@ -2435,7 +3921,7 @@ mod tests {
         source.save_to(&mut source_bytes).unwrap();
         fs::write(&source_path, &source_bytes).unwrap();
         let mut documents = HashMap::new();
-        documents.insert(23, open_document(source_path.clone()).unwrap());
+        documents.insert(23, open_document(source_path.clone(), None).unwrap());
 
         let event = handle_command(
             WorkerCommand::ExportPageRange {
@@ -2677,7 +4163,61 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(ink, WorkerEvent::Edited { result: Ok(_), .. }));
+        let signature = handle_command(
+            WorkerCommand::AddSignature {
+                id: 11,
+                page: 0,
+                x: 0.2,
+                y: 0.7,
+                name: "Grace Hopper".to_string(),
+            },
+            &mut documents,
+        )
+        .unwrap();
+        assert!(matches!(
+            signature,
+            WorkerEvent::Edited { result: Ok(_), .. }
+        ));
+        let undone = handle_command(WorkerCommand::Undo { id: 11 }, &mut documents).unwrap();
+        assert!(matches!(
+            undone,
+            WorkerEvent::Edited {
+                result: Ok(DocumentInfo { can_redo: true, .. }),
+                ..
+            }
+        ));
+        assert!(
+            !documents
+                .get(&11)
+                .unwrap()
+                .editable
+                .as_ref()
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap()
+                .contains("Grace Hopper")
+        );
+        let redone = handle_command(WorkerCommand::Redo { id: 11 }, &mut documents).unwrap();
+        assert!(matches!(
+            redone,
+            WorkerEvent::Edited {
+                result: Ok(DocumentInfo {
+                    can_redo: false,
+                    ..
+                }),
+                ..
+            }
+        ));
         let document = documents.get(&11).unwrap();
+        assert!(
+            document
+                .editable
+                .as_ref()
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap()
+                .contains("Grace Hopper")
+        );
         let id = page_id(document.editable.as_ref().unwrap(), 0).unwrap();
         let page = document
             .editable
