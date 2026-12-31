@@ -1,0 +1,22 @@
+[package]
+name = "acroforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AcroForge headless CLI — Full PDF automation workbench by Tervixa Forge"
+
+[[bin]]
+name = "acroforge-cli"
+path = "src/main.rs"
+
+[dependencies]
+acroforge-cos.workspace = true
+acroforge-render.workspace = true
+acroforge-ops.workspace = true
+acroforge-doc.workspace = true
+tiny-skia.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

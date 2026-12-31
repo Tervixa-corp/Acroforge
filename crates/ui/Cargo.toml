@@ -1,0 +1,31 @@
+[package]
+name = "acroforge-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AcroForge native cross-platform UI built with Rust and Slint (zero WebView/Electron)"
+
+[lib]
+name = "acroforge_ui"
+path = "src/lib.rs"
+
+[dependencies]
+slint.workspace = true
+acroforge-cos.workspace = true
+acroforge-render.workspace = true
+acroforge-ops.workspace = true
+acroforge-doc.workspace = true
+tiny-skia.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rfd.workspace = true
+image.workspace = true
+dirs.workspace = true
+arboard.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

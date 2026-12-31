@@ -1,0 +1,13 @@
+[package]
+name = "acroforge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AcroForge PDF Editor — Pure native cross-platform PDF suite by Tervixa Forge (Tervixa.corp)"
+
+[dependencies]
+acroforge-ui.workspace = true
+anyhow.workspace = true
+dirs.workspace = true

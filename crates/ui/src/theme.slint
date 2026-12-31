@@ -1,0 +1,112 @@
+// AcroForge Design System v2.0 — Semantic Matte Tonal Tokens
+// Brand: Tervixa Forge (Tervixa.corp) · https://forge.tervixa.in
+// Zero gradients. Single Tervixa cobalt accent. WCAG 2.1 AA >= 4.5:1 verified.
+
+export global Theme {
+    in-out property <bool> dark-mode: true;
+
+    // Bundled static TTF families (assets/fonts/)
+    out property <string> font-sans: "Inter";
+    out property <string> font-mono: "JetBrains Mono";
+
+    // Tiered tonal surface elevation (flat matte — zero gradients)
+    out property <color> surface-canvas: dark-mode ? #111113 : #f1f2f6;
+    out property <color> surface-container-low: dark-mode ? #19191c : #f6f7fa;
+    out property <color> surface-container: dark-mode ? #202024 : #ffffff;
+    out property <color> surface-container-high: dark-mode ? #28282e : #eceef4;
+    out property <color> surface-container-highest: dark-mode ? #32323a : #e2e5ee;
+    out property <color> surface-hero: dark-mode ? #1b1c22 : #ffffff;
+    out property <color> surface-popover: dark-mode ? #24242a : #ffffff;
+    out property <color> surface-paper: #ffffff;
+    out property <color> surface-fullscreen: #0b0b0d;
+    out property <color> scrim: dark-mode ? #09090bcc : #10152566;
+
+    // Restrained hairline borders (floating separation, inputs & focus rings only)
+    out property <color> border-hairline: dark-mode ? #ffffff12 : #e4e6ec;
+    out property <color> border-default: dark-mode ? #ffffff14 : #e4e6ec;
+    out property <color> border-strong: dark-mode ? #ffffff1f : #cfd3df;
+    out property <color> border-divider: dark-mode ? #ffffff0d : #eceef4;
+
+    // Typography foreground hierarchy (WCAG AA >= 4.5:1 on container & container-high)
+    out property <color> text-primary: dark-mode ? #f4f5f7 : #12151c;
+    out property <color> text-secondary: dark-mode ? #b0b3be : #4b5262;
+    out property <color> text-muted: dark-mode ? #8e92a0 : #636b7c;
+    out property <color> text-disabled: dark-mode ? #6b6f7d : #9ca3b2;
+
+    // Single calm Tervixa cobalt accent
+    out property <color> accent: dark-mode ? #2e6bff : #1757f4;
+    out property <color> accent-hover: dark-mode ? #407bff : #1247cc;
+    out property <color> accent-pressed: dark-mode ? #2258d9 : #0e38a3;
+    out property <color> accent-focus: dark-mode ? #4d8dff : #1757f4;
+    out property <color> accent-text: dark-mode ? #6ea3ff : #1449cc;
+    out property <color> accent-soft: dark-mode ? #1a2e52 : #e4ecff;
+    out property <color> accent-soft-hover: dark-mode ? #223a66 : #d4e1ff;
+    out property <color> on-accent: #ffffff;
+
+    // Neutral icon wells (replaces rainbow icon squares)
+    out property <color> icon-well: dark-mode ? #28282e : #eceef4;
+    out property <color> icon-well-glyph: dark-mode ? #c8cbd4 : #3b4154;
+    out property <color> icon-well-hover: dark-mode ? #1a2e52 : #e4ecff;
+    out property <color> icon-well-glyph-hover: dark-mode ? #6ea3ff : #1449cc;
+
+    // Semantic statuses (status / destructive / security / audit / toast ONLY)
+    out property <color> success: dark-mode ? #34d399 : #15803d;
+    out property <color> success-hover: dark-mode ? #10b981 : #166534;
+    out property <color> success-soft: dark-mode ? #132c22 : #e6f6ec;
+    out property <color> success-text: dark-mode ? #6ee7b7 : #166534;
+    out property <color> warning: dark-mode ? #fbbf24 : #b45309;
+    out property <color> warning-soft: dark-mode ? #2e2410 : #fdf3e1;
+    out property <color> warning-text: dark-mode ? #fcd34d : #92400e;
+    out property <color> danger: #dc2626;
+    out property <color> danger-hover: dark-mode ? #ef4444 : #b91c1c;
+    out property <color> danger-pressed: dark-mode ? #b91c1c : #991b1b;
+    out property <color> danger-soft: dark-mode ? #33191b : #feecec;
+    out property <color> danger-text: dark-mode ? #fca5a5 : #b91c1c;
+    out property <color> info: dark-mode ? #4d8dff : #1757f4;
+    out property <color> info-soft: dark-mode ? #1a2e52 : #e4ecff;
+    out property <color> info-text: dark-mode ? #6ea3ff : #1449cc;
+
+    // Soft matte elevation shadows & slim scrollbar thumbs
+    out property <color> shadow-island: dark-mode ? #00000038 : #1015250d;
+    out property <color> shadow-paper: dark-mode ? #00000066 : #1015251f;
+    out property <color> shadow-popover: dark-mode ? #00000073 : #1015251a;
+    out property <color> shadow-modal: dark-mode ? #00000099 : #1015252e;
+    out property <color> scrollbar-thumb: dark-mode ? #ffffff24 : #10152526;
+    out property <color> scrollbar-thumb-hover: dark-mode ? #ffffff3d : #10152540;
+
+    // Document canvas annotation overlays
+    out property <color> hit-fill: dark-mode ? #facc1555 : #facc1566;
+    out property <color> hit-active-fill: #f59e0b88;
+    out property <color> hit-active-stroke: #ea580c;
+    out property <color> drag-redact-fill: dark-mode ? #ef444438 : #ef444430;
+    out property <color> drag-redact-stroke: dark-mode ? #ef4444 : #dc2626;
+    out property <color> drag-highlight-fill: #facc1555;
+    out property <color> drag-highlight-stroke: dark-mode ? #eab308 : #ca8a04;
+    out property <color> drag-default-fill: dark-mode ? #4d8dff29 : #1757f424;
+    out property <color> drag-default-stroke: dark-mode ? #4d8dff : #1757f4;
+
+    // Layout & semantic radius grid (4px base)
+    out property <length> gutter: 10px;
+    out property <length> gutter-tight: 8px;
+    out property <length> canvas-padding: 32px;
+    out property <length> drawer-bottom-pad: 28px;
+    out property <length> radius-paper: 6px;
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 12px;
+    out property <length> radius-lg: 16px;
+    out property <length> radius-xl: 20px;
+    out property <length> radius-2xl: 24px;
+    out property <length> radius-hero: 28px;
+
+    // Compatibility aliases
+    out property <color> bg-canvas: root.surface-canvas;
+    out property <color> bg-chrome: root.surface-container;
+    out property <color> bg-panel: root.surface-container;
+    out property <color> bg-card: root.surface-container-high;
+    out property <color> bg-card-hover: root.surface-container-highest;
+    out property <color> bg-input: root.surface-container-low;
+    out property <color> bg-menu: root.surface-popover;
+    out property <color> bg-overlay: root.scrim;
+    out property <color> border: root.border-default;
+    out property <color> border-subtle: root.border-hairline;
+}

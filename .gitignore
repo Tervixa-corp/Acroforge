@@ -1,8 +1,26 @@
+# Build artifacts
 /target/
-/dist/
-/build/
+**/*.rs.bk
+*.pdb
+
+# Local tooling / legacy unused crates
+/.kilo/
+/crates/engine/
+/crates/ui-egui/
+
+# OS / editor / temporary files
+.DS_Store
+Thumbs.db
 *.log
 *.tmp
-.DS_Store
-# Toolchain and crate bundles supplied by Google Drive; keep them out of Git.
-/google_drive/
+*.bak
+*.swp
+*~
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
