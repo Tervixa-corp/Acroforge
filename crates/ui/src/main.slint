@@ -129,6 +129,80 @@ export struct SearchHitBox {
     active: bool,
 }
 
+component PdfPageSheet inherits Rectangle {
+    in property <PageRenderItem> pg;
+    in property <float> zoom-level;
+    in property <[SearchHitBox]> hit-boxes;
+    in property <bool> drag-active;
+    in property <int> drag-page;
+    in property <float> drag-x0;
+    in property <float> drag-y0;
+    in property <float> drag-x1;
+    in property <float> drag-y1;
+    in property <string> active-tool;
+    callback pointer-down(int, float, float);
+    callback pointer-move(int, float, float);
+    callback pointer-up(int, float, float);
+
+    width: (root.pg.width * root.zoom-level) * 1px;
+    height: (root.pg.height * root.zoom-level) * 1px;
+    background: Theme.surface-paper;
+    border-radius: 3px;
+    border-width: Theme.dark-mode ? 1px : 0px;
+    border-color: Theme.dark-mode ? #ffffff1c : transparent;
+    drop-shadow-blur: Theme.dark-mode ? 36px : 28px;
+    drop-shadow-color: Theme.dark-mode ? #00000099 : Theme.shadow-paper;
+    drop-shadow-offset-y: 10px;
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.pg.image;
+        image-fit: fill;
+    }
+
+    // Search match highlight overlays
+    for hb in root.hit-boxes: Rectangle {
+        visible: hb.page == root.pg.index;
+        x: hb.x * parent.width;
+        y: hb.y * parent.height;
+        width: max(4px, hb.w * parent.width);
+        height: max(4px, hb.h * parent.height);
+        background: hb.active ? Theme.hit-active-fill : Theme.hit-fill;
+        border-width: hb.active ? 1.5px : 0px;
+        border-color: Theme.hit-active-stroke;
+    }
+
+    // Live drag preview rectangle
+    if root.drag-active && root.drag-page == root.pg.index: Rectangle {
+        x: min(root.drag-x0, root.drag-x1) * parent.width;
+        y: min(root.drag-y0, root.drag-y1) * parent.height;
+        width: max(2px, abs(root.drag-x1 - root.drag-x0) * parent.width);
+        height: max(2px, abs(root.drag-y1 - root.drag-y0) * parent.height);
+        background: root.active-tool == "redact" ? Theme.drag-redact-fill
+            : (root.active-tool == "highlight" ? Theme.drag-highlight-fill : Theme.drag-default-fill);
+        border-width: 1.5px;
+        border-color: root.active-tool == "redact" ? Theme.drag-redact-stroke
+            : (root.active-tool == "highlight" ? Theme.drag-highlight-stroke : Theme.drag-default-stroke);
+    }
+
+    // Pointer capture surface (100% preserved normalized 0..1 math; Hand panning runs in AfScrollView)
+    TouchArea {
+        enabled: root.active-tool != "hand";
+        mouse-cursor: root.active-tool == "select" ? default : crosshair;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                root.pointer-down(root.pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
+            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
+                root.pointer-up(root.pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
+            }
+        }
+        moved => {
+            root.pointer-move(root.pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: root.window-title;
     icon: @image-url("../../../assets/icon.png");
@@ -148,6 +222,7 @@ export component MainWindow inherits Window {
 
     init => {
         Palette.color-scheme = Theme.dark-mode ? ColorScheme.dark : ColorScheme.light;
+        root-fs.focus();
     }
 
     // Responsive layout flags
@@ -207,6 +282,30 @@ export component MainWindow inherits Window {
     in-out property <bool> show-print-modal: false;
     in-out property <bool> show-shortcuts-modal: false;
     in-out property <bool> fullscreen-mode: false;
+    property <bool> prev-full-screen: false;
+    property <bool> any-modal-open: root.show-palette || root.show-create-modal || root.show-password-modal || root.show-prefs || root.show-about || root.show-print-modal || root.show-shortcuts-modal;
+
+    changed any-modal-open => {
+        if !root.any-modal-open {
+            root-fs.focus();
+        }
+    }
+
+    changed fullscreen-mode => {
+        if root.fullscreen-mode && root.has-document {
+            root.prev-full-screen = root.full-screen;
+            root.full-screen = true;
+        } else if !root.fullscreen-mode {
+            root.full-screen = root.prev-full-screen;
+            root-fs.focus();
+        }
+    }
+
+    changed has-document => {
+        if !root.has-document && root.fullscreen-mode {
+            root.fullscreen-mode = false;
+        }
+    }
     in-out property <string> print-range: "all";
     in-out property <bool> print-grayscale: false;
     in-out property <bool> print-marks: false;
@@ -354,6 +453,7 @@ export component MainWindow inherits Window {
     callback delete-attachment(string);
     callback run-ocr();
     callback update-form-field(string, string);
+    callback form-field-draft-changed(string, string);
     callback toggle-form-checkbox(string, bool);
     callback flatten-form();
     callback reset-form();
@@ -385,9 +485,31 @@ export component MainWindow inherits Window {
     callback canvas-pointer-up(int, float, float);
     callback canvas-scroll-page(int);
 
-    // Keyboard shortcuts scope
-    FocusScope {
+    // Keyboard shortcuts scope (wraps main UI AND all overlays/modals so Escape always reaches it)
+    root-fs := FocusScope {
+        width: 100%;
+        height: 100%;
+
         key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.fullscreen-mode { root.fullscreen-mode = false; return accept; }
+                if root.show-password-modal { root.show-password-modal = false; return accept; }
+                if root.show-print-modal { root.show-print-modal = false; return accept; }
+                if root.show-shortcuts-modal { root.show-shortcuts-modal = false; return accept; }
+                if root.show-palette { root.show-palette = false; return accept; }
+                if root.show-about { root.show-about = false; return accept; }
+                if root.show-prefs { root.show-prefs = false; return accept; }
+                if root.show-create-modal { root.show-create-modal = false; return accept; }
+                if root.open-menu != "" { root.open-menu = ""; root-fs.focus(); return accept; }
+                if root.show-find-bar { root.show-find-bar = false; root-fs.focus(); return accept; }
+                root.set-tool("select");
+                return accept;
+            }
+            if event.text == Key.RightArrow && root.fullscreen-mode { root.go-page(root.current-page + 1); return accept; }
+            if event.text == Key.LeftArrow && root.fullscreen-mode { root.go-page(root.current-page - 1); return accept; }
+            if root.any-modal-open { return reject; }
+            if event.modifiers.control && event.text == "l" && (root.has-document || root.fullscreen-mode) { root.fullscreen-mode = !root.fullscreen-mode; return accept; }
+            if event.text == Key.F11 && (root.has-document || root.fullscreen-mode) { root.fullscreen-mode = !root.fullscreen-mode; return accept; }
             if event.modifiers.control && event.text == "o" { root.command("file.open"); return accept; }
             if event.modifiers.control && event.text == "n" { root.command("file.new"); return accept; }
             if event.modifiers.control && event.modifiers.shift && (event.text == "s" || event.text == "S") { root.command("file.save_as"); return accept; }
@@ -401,24 +523,7 @@ export component MainWindow inherits Window {
             if event.modifiers.control && event.text == "-" { root.command("view.zoom_out"); return accept; }
             if event.modifiers.control && event.text == "0" { root.command("view.fit_page"); return accept; }
             if event.modifiers.control && event.text == "p" { root.command("file.print"); return accept; }
-            if event.modifiers.control && event.text == "l" { root.fullscreen-mode = !root.fullscreen-mode; return accept; }
-            if event.text == Key.F11 { root.fullscreen-mode = !root.fullscreen-mode; return accept; }
             if event.text == Key.F1 { root.show-shortcuts-modal = !root.show-shortcuts-modal; return accept; }
-            if event.text == Key.RightArrow && root.fullscreen-mode { root.go-page(root.current-page + 1); return accept; }
-            if event.text == Key.LeftArrow && root.fullscreen-mode { root.go-page(root.current-page - 1); return accept; }
-            if event.text == Key.Escape {
-                if root.fullscreen-mode { root.fullscreen-mode = false; return accept; }
-                if root.show-print-modal { root.show-print-modal = false; return accept; }
-                if root.show-shortcuts-modal { root.show-shortcuts-modal = false; return accept; }
-                if root.open-menu != "" { root.open-menu = ""; return accept; }
-                if root.show-palette { root.show-palette = false; return accept; }
-                if root.show-about { root.show-about = false; return accept; }
-                if root.show-prefs { root.show-prefs = false; return accept; }
-                if root.show-create-modal { root.show-create-modal = false; return accept; }
-                if root.show-find-bar { root.show-find-bar = false; return accept; }
-                root.set-tool("select");
-                return accept;
-            }
             if event.text == Key.PageDown { root.go-page(root.current-page + 1); return accept; }
             if event.text == Key.PageUp { root.go-page(root.current-page - 1); return accept; }
             if event.text == Key.Home && root.has-document { root.go-page(0); return accept; }
@@ -1201,7 +1306,7 @@ export component MainWindow inherits Window {
 
                             // Quiet brand footer
                             Text {
-                                text: "AcroForge v0.1  ·  Tervixa Forge (Tervixa.corp)  ·  tervixa.in  ·  forge.tervixa.in  ·  Pure Native Rust + Slint";
+                                text: "AcroForge v2.0.0  ·  Tervixa Forge (Tervixa.corp)  ·  tervixa.in  ·  forge.tervixa.in  ·  Pure Native Rust + Slint";
                                 font-family: Theme.font-sans;
                                 font-size: 11.5px;
                                 font-weight: 400;
@@ -1901,6 +2006,7 @@ export component MainWindow inherits Window {
                         content-height: max(self.visible-height, content-col.preferred-height);
                         content-width: max(self.visible-width, content-col.preferred-width);
                         show-h-scrollbar: true;
+                        pan-enabled: root.active-tool == "hand";
 
                         content-col := VerticalLayout {
                             width: max(pdf-scroll.visible-width, self.preferred-width);
@@ -1911,66 +2017,48 @@ export component MainWindow inherits Window {
                             spacing: 24px;
                             alignment: center;
 
-                            for pg in root.visible-pages: HorizontalLayout {
+                            if root.view-mode == "two": HorizontalLayout {
                                 alignment: center;
+                                spacing: 20px;
 
-                                Rectangle {
-                                    width: (pg.width * root.zoom-level) * 1px;
-                                    height: (pg.height * root.zoom-level) * 1px;
-                                    background: Theme.surface-paper;
-                                    border-radius: 3px;
-                                    border-width: Theme.dark-mode ? 1px : 0px;
-                                    border-color: Theme.dark-mode ? #ffffff1c : transparent;
-                                    drop-shadow-blur: Theme.dark-mode ? 36px : 28px;
-                                    drop-shadow-color: Theme.dark-mode ? #00000099 : Theme.shadow-paper;
-                                    drop-shadow-offset-y: 10px;
+                                for pg in root.visible-pages: PdfPageSheet {
+                                    pg: pg;
+                                    zoom-level: root.zoom-level;
+                                    hit-boxes: root.hit-boxes;
+                                    drag-active: root.drag-active;
+                                    drag-page: root.drag-page;
+                                    drag-x0: root.drag-x0;
+                                    drag-y0: root.drag-y0;
+                                    drag-x1: root.drag-x1;
+                                    drag-y1: root.drag-y1;
+                                    active-tool: root.active-tool;
+                                    pointer-down(idx, x, y) => { root.canvas-pointer-down(idx, x, y); }
+                                    pointer-move(idx, x, y) => { root.canvas-pointer-move(idx, x, y); }
+                                    pointer-up(idx, x, y) => { root.canvas-pointer-up(idx, x, y); }
+                                }
+                            }
 
-                                    Image {
-                                        width: parent.width;
-                                        height: parent.height;
-                                        source: pg.image;
-                                        image-fit: fill;
-                                    }
+                            if root.view-mode != "two": VerticalLayout {
+                                alignment: center;
+                                spacing: 24px;
 
-                                    // Search match highlight overlays
-                                    for hb in root.hit-boxes: Rectangle {
-                                        visible: hb.page == pg.index;
-                                        x: hb.x * parent.width;
-                                        y: hb.y * parent.height;
-                                        width: max(4px, hb.w * parent.width);
-                                        height: max(4px, hb.h * parent.height);
-                                        background: hb.active ? Theme.hit-active-fill : Theme.hit-fill;
-                                        border-width: hb.active ? 1.5px : 0px;
-                                        border-color: Theme.hit-active-stroke;
-                                    }
+                                for pg in root.visible-pages: HorizontalLayout {
+                                    alignment: center;
 
-                                    // Live drag preview rectangle
-                                    if root.drag-active && root.drag-page == pg.index: Rectangle {
-                                        x: min(root.drag-x0, root.drag-x1) * parent.width;
-                                        y: min(root.drag-y0, root.drag-y1) * parent.height;
-                                        width: max(2px, abs(root.drag-x1 - root.drag-x0) * parent.width);
-                                        height: max(2px, abs(root.drag-y1 - root.drag-y0) * parent.height);
-                                        background: root.active-tool == "redact" ? Theme.drag-redact-fill
-                                            : (root.active-tool == "highlight" ? Theme.drag-highlight-fill : Theme.drag-default-fill);
-                                        border-width: 1.5px;
-                                        border-color: root.active-tool == "redact" ? Theme.drag-redact-stroke
-                                            : (root.active-tool == "highlight" ? Theme.drag-highlight-stroke : Theme.drag-default-stroke);
-                                    }
-
-                                    // Pointer capture surface (100% preserved normalized 0..1 math)
-                                    TouchArea {
-                                        mouse-cursor: root.active-tool == "hand" ? grab
-                                            : (root.active-tool == "select" ? default : crosshair);
-                                        pointer-event(ev) => {
-                                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
-                                                root.canvas-pointer-down(pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
-                                            } else if ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left {
-                                                root.canvas-pointer-up(pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
-                                            }
-                                        }
-                                        moved => {
-                                            root.canvas-pointer-move(pg.index, self.mouse-x / self.width, self.mouse-y / self.height);
-                                        }
+                                    PdfPageSheet {
+                                        pg: pg;
+                                        zoom-level: root.zoom-level;
+                                        hit-boxes: root.hit-boxes;
+                                        drag-active: root.drag-active;
+                                        drag-page: root.drag-page;
+                                        drag-x0: root.drag-x0;
+                                        drag-y0: root.drag-y0;
+                                        drag-x1: root.drag-x1;
+                                        drag-y1: root.drag-y1;
+                                        active-tool: root.active-tool;
+                                        pointer-down(idx, x, y) => { root.canvas-pointer-down(idx, x, y); }
+                                        pointer-move(idx, x, y) => { root.canvas-pointer-move(idx, x, y); }
+                                        pointer-up(idx, x, y) => { root.canvas-pointer-up(idx, x, y); }
                                     }
                                 }
                             }
@@ -1999,6 +2087,7 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                                 input-height: 32px;
                                 pill: true;
+                                auto-focus: true;
                                 leading-icon: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4";
                                 placeholder-text: "Find in document...";
                                 text <=> root.find-query;
@@ -2303,6 +2392,16 @@ export component MainWindow inherits Window {
                                                 input-height: 32px;
                                                 text: f.value;
                                                 read-only: f.read-only;
+                                                edited(val) => {
+                                                    if !f.read-only {
+                                                        root.form-field-draft-changed(f.name, val);
+                                                    }
+                                                }
+                                                focus-lost(val) => {
+                                                    if !f.read-only && val != f.value {
+                                                        root.form-field-draft-changed(f.name, val);
+                                                    }
+                                                }
                                                 accepted(val) => { root.update-form-field(f.name, val); }
                                             }
                                         }
@@ -2559,7 +2658,6 @@ export component MainWindow inherits Window {
                 }
             }
         }
-    }
 
     // =========================================================================
     // FLOATING DROPDOWN MENUS (r=18, pad=6 -> item r=12, AUTO-SIZED height!)
@@ -2667,7 +2765,7 @@ export component MainWindow inherits Window {
             padding: 6px; spacing: 1px;
             MenuItemRow { label: "Command Palette..."; shortcut: "Ctrl+K"; clicked => { root.open-menu = ""; root.command("app.palette"); } }
             MenuItemRow { label: "Keyboard Shortcuts..."; shortcut: "F1"; clicked => { root.open-menu = ""; root.show-shortcuts-modal = true; } }
-            MenuItemRow { label: "Full Screen Presentation"; shortcut: "F11"; clicked => { root.open-menu = ""; root.fullscreen-mode = true; } }
+            MenuItemRow { label: "Full Screen Presentation"; shortcut: "F11"; clicked => { root.open-menu = ""; if root.has-document { root.fullscreen-mode = true; } } }
             MenuItemRow { separator: true; }
             MenuItemRow { label: "About AcroForge"; clicked => { root.open-menu = ""; root.show-about = true; } }
         }
@@ -2699,6 +2797,7 @@ export component MainWindow inherits Window {
                 AfInput {
                     input-height: 42px;
                     pill: true;
+                    auto-focus: true;
                     leading-icon: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4";
                     placeholder-text: "Type a command or PDF tool...";
                     text <=> root.palette-query;
@@ -2790,7 +2889,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     spacing: 5px;
                     Text { text: "Document Title"; font-size: 11.5px; font-weight: 500; color: Theme.text-secondary; }
-                    AfInput { text <=> root.create-title; }
+                    AfInput { auto-focus: true; text <=> root.create-title; }
                 }
                 VerticalLayout {
                     spacing: 5px;
@@ -2817,6 +2916,7 @@ export component MainWindow inherits Window {
     // Password Prompt Modal
     if root.show-password-modal: Rectangle {
         width: 100%; height: 100%; background: Theme.scrim;
+        TouchArea {}
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -2833,7 +2933,7 @@ export component MainWindow inherits Window {
 
                 Text { text: "Password Protected PDF"; font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: Theme.text-primary; }
                 Text { text: root.password-prompt-file; font-family: Theme.font-mono; font-size: 11px; color: Theme.text-muted; overflow: elide; }
-                AfInput { placeholder-text: "Enter password"; password: true; text <=> root.pwd-input; accepted(_) => { root.submit-password(); } }
+                AfInput { auto-focus: true; placeholder-text: "Enter password"; password: true; text <=> root.pwd-input; accepted(_) => { root.submit-password(); } }
                 if root.password-error != "": Text { text: root.password-error; font-size: 12px; color: Theme.danger-text; }
                 HorizontalLayout {
                     padding-top: 8px;
@@ -2915,7 +3015,7 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         spacing: 2px;
-                        Text { text: "AcroForge v0.1.0"; font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: Theme.text-primary; }
+                        Text { text: "AcroForge v2.0.0"; font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: Theme.text-primary; }
                         Text { text: "Tervixa Forge  ·  Tervixa.corp"; font-size: 12.5px; font-weight: 500; color: Theme.accent-text; }
                     }
                 }
@@ -2925,7 +3025,7 @@ export component MainWindow inherits Window {
                 }
                 AfSubCard {
                     Text {
-                        text: "Web: https://tervixa.in  ·  https://forge.tervixa.in\nTagline: Build. Innovate. Learn.\nArchitecture: Clean-room native PDF engine (COS + Render + Ops + Doc)";
+                        text: "Web: https://tervixa.in  ·  https://forge.tervixa.in\nRepo: https://github.com/Tervixa-corp/Acroforge\nTagline: Build. Innovate. Learn.\nArchitecture: Clean-room native PDF engine (COS + Render + Ops + Doc)";
                         font-family: Theme.font-mono;
                         font-size: 11px;
                         color: Theme.text-muted;
@@ -2964,7 +3064,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     spacing: 5px;
                     Text { text: "Page Range (e.g. all, 1-3, 1,4)"; font-size: 11.5px; font-weight: 500; color: Theme.text-secondary; }
-                    AfInput { mono: true; text <=> root.print-range; }
+                    AfInput { auto-focus: true; mono: true; text <=> root.print-range; }
                 }
                 AfCheckBox { text: "Print in Grayscale (DeviceGray)"; checked <=> root.print-grayscale; }
                 AfCheckBox { text: "Include Prepress Crop & Registration Marks"; checked <=> root.print-marks; }
@@ -3012,6 +3112,7 @@ export component MainWindow inherits Window {
                         { k: "Ctrl+P", d: "Print dialog" },
                         { k: "F11 / Ctrl+L", d: "Full Screen Presentation" },
                         { k: "PgUp / PgDn / Home / End", d: "Navigate pages" },
+                        { k: "Left / Right Arrow", d: "Prev / Next page in presentation" },
                         { k: "Esc", d: "Close overlay / Select tool" },
                     ]: HorizontalLayout {
                         spacing: 12px;
@@ -3122,5 +3223,6 @@ export component MainWindow inherits Window {
                 clicked => { root.dismiss-toast(); }
             }
         }
+    }
     }
 }

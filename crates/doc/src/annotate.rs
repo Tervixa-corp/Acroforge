@@ -16,8 +16,6 @@ use acroforge_cos::{
 };
 use acroforge_ops::collect_pages;
 
-use crate::metadata::next_object_number;
-
 /// The four text-markup annotations, all of which share the `/QuadPoints`
 /// geometry model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,57 +188,111 @@ fn gs_dict(opacity: f32, multiply: bool) -> Dict {
     d
 }
 
-/// A filled rectangle appearance, with the annotation's opacity baked in.
-fn fill_appearance(width: f64, height: f64, style: &AnnotStyle) -> Stream {
+/// A stroked-line or highlight appearance covering every selected rectangle in
+/// display space so separated selections never bridge gaps and marks stay
+/// aligned with text on rotated pages.
+fn mark_appearance(
+    geom: &Geom,
+    mark: Mark,
+    rects: &[[f64; 4]],
+    bbox: [f64; 4],
+    style: &AnnotStyle,
+) -> Stream {
+    let width = (bbox[2] - bbox[0]).abs().max(1.0);
+    let height = (bbox[3] - bbox[1]).abs().max(1.0);
     let (r, g, b) = style.color;
-    let content = format!(
-        "q\n/GS0 gs\n{r:.4} {g:.4} {b:.4} rg\n0 0 {w:.4} {h:.4} re f\nQ\n",
-        w = width.max(0.01),
-        h = height.max(0.01),
-    );
-    let mut res = Dict::new();
-    let mut states = Dict::new();
-    states.insert(
-        "GS0".into(),
-        Object::Dict(gs_dict(style.opacity, true)),
-    );
-    res.insert("ExtGState".into(), Object::Dict(states));
-    form(width, height, content, Some(res))
-}
-
-/// A stroked-line appearance, used by underline, strike-out and squiggly.
-fn line_appearance(width: f64, height: f64, y: f64, style: &AnnotStyle, squiggly: bool) -> Stream {
-    let (r, g, b) = style.color;
-    let w = width.max(0.01);
     let thickness = style.border.max(0.3);
-    let path = if squiggly {
-        let step = (thickness * 2.0).max(1.2);
-        let mut out = String::from("0 ");
-        out.push_str(&format!("{y:.4} m\n"));
-        let mut x = 0.0;
-        let mut up = true;
-        while x < w {
-            x = (x + step).min(w);
-            let yy = if up { y + step * 0.5 } else { y };
-            out.push_str(&format!("{x:.4} {yy:.4} l\n"));
-            up = !up;
+    let mut content = format!("q\n/GS0 gs\n");
+    let multiply = matches!(mark, Mark::Highlight);
+
+    match mark {
+        Mark::Highlight => {
+            content.push_str(&format!("{r:.4} {g:.4} {b:.4} rg\n"));
+            for rect in rects {
+                let (ax0, ay0) = (rect[0].min(rect[2]), rect[1].min(rect[3]));
+                let (ax1, ay1) = (rect[0].max(rect[2]), rect[1].max(rect[3]));
+                let corners = [
+                    geom.point(ax0, ay0),
+                    geom.point(ax1, ay0),
+                    geom.point(ax1, ay1),
+                    geom.point(ax0, ay1),
+                ];
+                content.push_str(&format!(
+                    "{:.4} {:.4} m\n{:.4} {:.4} l\n{:.4} {:.4} l\n{:.4} {:.4} l\nh\nf\n",
+                    corners[0].0 - bbox[0],
+                    corners[0].1 - bbox[1],
+                    corners[1].0 - bbox[0],
+                    corners[1].1 - bbox[1],
+                    corners[2].0 - bbox[0],
+                    corners[2].1 - bbox[1],
+                    corners[3].0 - bbox[0],
+                    corners[3].1 - bbox[1],
+                ));
+            }
         }
-        out
-    } else {
-        format!("0 {y:.4} m\n{w:.4} {y:.4} l\n", w = w, y = y)
-    };
-    let content = format!(
-        "q\n/GS0 gs\n{r:.4} {g:.4} {b:.4} RG\n{thickness:.4} w\n1 J\n{path}S\nQ\n",
-        thickness = thickness,
-    );
+        Mark::Underline | Mark::StrikeOut | Mark::Squiggly => {
+            content.push_str(&format!(
+                "{r:.4} {g:.4} {b:.4} RG\n{thickness:.4} w\n1 J\n"
+            ));
+            for rect in rects {
+                let (ax0, ay0) = (rect[0].min(rect[2]), rect[1].min(rect[3]));
+                let (ax1, ay1) = (rect[0].max(rect[2]), rect[1].max(rect[3]));
+                let line_y = if matches!(mark, Mark::StrikeOut) {
+                    ay0 + (ay1 - ay0) * 0.6
+                } else {
+                    ay1
+                };
+                let p0 = geom.point(ax0, line_y);
+                let p1 = geom.point(ax1, line_y);
+                let sx = p0.0 - bbox[0];
+                let sy = p0.1 - bbox[1];
+                let ex = p1.0 - bbox[0];
+                let ey = p1.1 - bbox[1];
+                if matches!(mark, Mark::Squiggly) {
+                    let dx = ex - sx;
+                    let dy = ey - sy;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let step = (thickness * 2.0).max(1.2);
+                    if len > 1e-4 {
+                        let tx = dx / len;
+                        let ty = dy / len;
+                        // Normal pointing "up" in display space (toward ay0).
+                        let up0 = geom.point(ax0, line_y - 1.0);
+                        let nx = up0.0 - p0.0;
+                        let ny = up0.1 - p0.1;
+                        let nlen = (nx * nx + ny * ny).sqrt().max(1e-6);
+                        let (nx, ny) = (nx / nlen, ny / nlen);
+                        content.push_str(&format!("{sx:.4} {sy:.4} m\n"));
+                        let mut dist = 0.0;
+                        let mut up = true;
+                        while dist < len {
+                            dist = (dist + step).min(len);
+                            let amp = if up { step * 0.5 } else { 0.0 };
+                            content.push_str(&format!(
+                                "{:.4} {:.4} l\n",
+                                sx + tx * dist + nx * amp,
+                                sy + ty * dist + ny * amp
+                            ));
+                            up = !up;
+                        }
+                        content.push_str("S\n");
+                    }
+                } else {
+                    content.push_str(&format!("{sx:.4} {sy:.4} m\n{ex:.4} {ey:.4} l\nS\n"));
+                }
+            }
+        }
+    }
+
+    content.push_str("Q\n");
     let mut res = Dict::new();
     let mut states = Dict::new();
-    states.insert("GS0".into(), Object::Dict(gs_dict(style.opacity, false)));
+    states.insert("GS0".into(), Object::Dict(gs_dict(style.opacity, multiply)));
     res.insert("ExtGState".into(), Object::Dict(states));
     form(width, height, content, Some(res))
 }
 
-/// A dashed outline, used by the square shape annotation.
+/// An outline rectangle appearance, used by the square shape annotation.
 fn outline_appearance(width: f64, height: f64, style: &AnnotStyle) -> Stream {
     let (r, g, b) = style.color;
     let t = style.border.max(0.5);
@@ -249,6 +301,41 @@ fn outline_appearance(width: f64, height: f64, style: &AnnotStyle) -> Stream {
         t = t,
         w = (width - 2.0 * t).max(0.01),
         h = (height - 2.0 * t).max(0.01),
+    );
+    let mut res = Dict::new();
+    let mut states = Dict::new();
+    states.insert("GS0".into(), Object::Dict(gs_dict(style.opacity, false)));
+    res.insert("ExtGState".into(), Object::Dict(states));
+    form(width, height, content, Some(res))
+}
+
+/// An elliptical outline appearance, used by the circle shape annotation.
+fn ellipse_appearance(width: f64, height: f64, style: &AnnotStyle) -> Stream {
+    let (r, g, b) = style.color;
+    let t = style.border.max(0.5);
+    let rx = ((width - 2.0 * t) * 0.5).max(0.01);
+    let ry = ((height - 2.0 * t) * 0.5).max(0.01);
+    let cx = width * 0.5;
+    let cy = height * 0.5;
+    const KAPPA: f64 = 0.5522847498;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let content = format!(
+        "q\n/GS0 gs\n{r:.4} {g:.4} {b:.4} RG\n{t:.4} w\n\
+         {x0:.4} {cy:.4} m\n\
+         {x0:.4} {cy_pk:.4} {cx_pk:.4} {y1:.4} {cx:.4} {y1:.4} c\n\
+         {cx_mk:.4} {y1:.4} {x1:.4} {cy_pk:.4} {x1:.4} {cy:.4} c\n\
+         {x1:.4} {cy_mk:.4} {cx_mk:.4} {y0:.4} {cx:.4} {y0:.4} c\n\
+         {cx_pk:.4} {y0:.4} {x0:.4} {cy_mk:.4} {x0:.4} {cy:.4} c\n\
+         S\nQ\n",
+        x0 = cx + rx,
+        x1 = cx - rx,
+        y0 = cy - ry,
+        y1 = cy + ry,
+        cx_pk = cx + kx,
+        cx_mk = cx - kx,
+        cy_pk = cy + ky,
+        cy_mk = cy - ky,
     );
     let mut res = Dict::new();
     let mut states = Dict::new();
@@ -274,20 +361,18 @@ fn text_appearance(width: f64, height: f64, text: &str, size: f64, style: &Annot
     ));
     content.push_str("0 0 0 rg\nBT\n/F0 ");
     content.push_str(&format!("{size:.2} Tf\n"));
-    // Start one line down from the top edge.
+    // Start one line down from the top edge; use `Tm` for each absolute baseline.
     let mut y = height - size - 2.0;
-    for line in text.split('\n').take(200) {
+    for (idx, line) in text.split('\n').take(200).enumerate() {
+        if idx > 0 && y < 0.0 {
+            break;
+        }
         content.push_str(&format!(
-            "2 {y:.2} Td\n({}) Tj\n",
+            "1 0 0 1 2.00 {y:.2} Tm\n({}) Tj\n",
             escape_pdf(line),
             y = y.max(0.0)
         ));
-        // `Td` is relative, so reset the position for the next line.
-        content.push_str(&format!("0 {:.2} Td\n", -(size * 1.2)));
         y -= size * 1.2;
-        if y < 0.0 {
-            break;
-        }
     }
     content.push_str("ET\nQ\n");
 
@@ -368,24 +453,76 @@ fn note_appearance(size: f64) -> Stream {
     form(s, s, content, None)
 }
 
-pub(crate) fn escape_pdf(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+pub(crate) fn char_to_winansi(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    if (0x20..=0x7E).contains(&cp) || (0xA0..=0xFF).contains(&cp) {
+        return Some(cp as u8);
+    }
+    match ch {
+        '\u{20AC}' => Some(0x80),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => None,
+    }
+}
+
+/// Encode text as ASCII-safe PDF literal bytes using WinAnsiEncoding.
+/// When `strict` is true, returns an error on characters outside WinAnsi.
+pub(crate) fn encode_winansi_pdf_literal(text: &str, strict: bool) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() + 8);
     for ch in text.chars() {
         match ch {
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\\' => out.push_str("\\\\"),
+            '(' => out.extend_from_slice(b"\\("),
+            ')' => out.extend_from_slice(b"\\)"),
+            '\\' => out.extend_from_slice(b"\\\\"),
             '\r' => {}
-            '\t' => out.push(' '),
-            c if (c as u32) < 32 => out.push(' '),
-            // The base-14 Helvetica with WinAnsi cannot render much beyond
-            // Latin-1, so anything higher becomes a question mark rather than
-            // corrupting the stream.
-            c if (c as u32) > 0xFF => out.push('?'),
-            c => out.push(c),
+            '\t' => out.push(b' '),
+            c if (c as u32) < 32 => out.push(b' '),
+            c => match char_to_winansi(c) {
+                Some(b) if b >= 0x80 => {
+                    out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+                }
+                Some(b) => out.push(b),
+                None if strict => {
+                    return Err(Error::Unsupported(format!(
+                        "character '{}' (U+{:04X}) cannot be encoded in WinAnsiEncoding",
+                        c, c as u32
+                    )));
+                }
+                None => out.push(b'?'),
+            },
         }
     }
-    out
+    Ok(out)
+}
+
+pub(crate) fn escape_pdf(text: &str) -> String {
+    let bytes = encode_winansi_pdf_literal(text, false).unwrap_or_default();
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +564,7 @@ impl<'a> Editor<'a> {
         };
 
         Ok(Editor {
-            writer: IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_object_number(doc)),
+            writer: crate::metadata::incremental_writer(doc),
             page_ref,
             page,
             annots_ref,
@@ -540,22 +677,22 @@ pub fn add_mark(
     let mut quads = Vec::with_capacity(rects.len() * 8);
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for r in rects {
-        let [x0, y0, x1, y1] = geom.rect(r[0], r[1], r[2], r[3]);
-        quads.extend_from_slice(&[x0, y1, x1, y1, x0, y0, x1, y0]);
-        bbox[0] = bbox[0].min(x0);
-        bbox[1] = bbox[1].min(y0);
-        bbox[2] = bbox[2].max(x1);
-        bbox[3] = bbox[3].max(y1);
+        let (ax0, ay0) = (r[0].min(r[2]), r[1].min(r[3]));
+        let (ax1, ay1) = (r[0].max(r[2]), r[1].max(r[3]));
+        let ul = geom.point(ax0, ay0);
+        let ur = geom.point(ax1, ay0);
+        let ll = geom.point(ax0, ay1);
+        let lr = geom.point(ax1, ay1);
+        quads.extend_from_slice(&[ul.0, ul.1, ur.0, ur.1, ll.0, ll.1, lr.0, lr.1]);
+        for (px, py) in [ul, ur, ll, lr] {
+            bbox[0] = bbox[0].min(px);
+            bbox[1] = bbox[1].min(py);
+            bbox[2] = bbox[2].max(px);
+            bbox[3] = bbox[3].max(py);
+        }
     }
 
-    let width = (bbox[2] - bbox[0]).abs().max(1.0);
-    let height = (bbox[3] - bbox[1]).abs().max(1.0);
-    let appearance = match mark {
-        Mark::Highlight => fill_appearance(width, height, style),
-        Mark::Underline => line_appearance(width, height, 0.0, style, false),
-        Mark::StrikeOut => line_appearance(width, height, height * 0.4, style, false),
-        Mark::Squiggly => line_appearance(width, height, 0.0, style, true),
-    };
+    let appearance = mark_appearance(&geom, mark, rects, bbox, style);
     let ap_ref = editor.alloc(Object::Stream(appearance));
 
     let mut extra = Dict::new();
@@ -642,7 +779,12 @@ pub fn add_shape(
     );
     let width = (rect[2] - rect[0]).abs().max(1.0);
     let height = (rect[3] - rect[1]).abs().max(1.0);
-    let ap_ref = editor.alloc(Object::Stream(outline_appearance(width, height, style)));
+    let ap_stream = if ellipse {
+        ellipse_appearance(width, height, style)
+    } else {
+        outline_appearance(width, height, style)
+    };
+    let ap_ref = editor.alloc(Object::Stream(ap_stream));
 
     let mut extra = Dict::new();
     extra.insert("IC".into(), Object::Array(Vec::new()));
@@ -1074,7 +1216,47 @@ mod tests {
     #[test]
     fn escape_handles_parens_and_unicode() {
         assert_eq!(escape_pdf("a(b)c"), "a\\(b\\)c");
-        assert_eq!(escape_pdf("café"), "café");
+        assert_eq!(escape_pdf("café"), "caf\\351");
+        assert_eq!(escape_pdf("€"), "\\200");
         assert_eq!(escape_pdf("日本"), "??");
+    }
+
+    #[test]
+    fn freetext_uses_absolute_tm_and_ellipse_draws_curves() {
+        let stream = text_appearance(120.0, 80.0, "Line 1\nLine 2", 11.0, &AnnotStyle::default());
+        let body = String::from_utf8(stream.raw).unwrap();
+        assert!(body.contains("1 0 0 1 2.00 67.00 Tm"), "{body}");
+        assert!(body.contains("1 0 0 1 2.00 53.80 Tm"), "{body}");
+        assert!(!body.contains(" Td"), "{body}");
+
+        let ell = ellipse_appearance(100.0, 60.0, &AnnotStyle::ink((0.1, 0.2, 0.9), 1.5));
+        let ebody = String::from_utf8(ell.raw).unwrap();
+        assert!(ebody.contains(" c\n"), "ellipse must use bezier curves: {ebody}");
+        assert!(!ebody.contains(" re S"), "ellipse must not draw a rectangle: {ebody}");
+    }
+
+    #[test]
+    fn mark_appearance_draws_each_rect_and_rotates_underline() {
+        let geom_rot = Geom {
+            crop: [0.0, 0.0, 595.0, 842.0],
+            rotate: 90,
+        };
+        let rects = [[10.0, 20.0, 110.0, 36.0], [10.0, 60.0, 110.0, 76.0]];
+        let bbox = [20.0, 10.0, 76.0, 110.0];
+        let u = mark_appearance(&geom_rot, Mark::Underline, &rects, bbox, &AnnotStyle::underline());
+        let body = String::from_utf8(u.raw).unwrap();
+        // Two separate vertical user-space strokes (which display horizontal after /Rotate 90).
+        assert_eq!(body.matches("\nS\n").count(), 2, "{body}");
+        assert!(body.contains("16.0000 0.0000 m\n16.0000 100.0000 l"), "{body}");
+        assert!(body.contains("56.0000 0.0000 m\n56.0000 100.0000 l"), "{body}");
+
+        let geom_0 = Geom {
+            crop: [0.0, 0.0, 595.0, 842.0],
+            rotate: 0,
+        };
+        let hb = [10.0, 766.0, 110.0, 822.0];
+        let h = mark_appearance(&geom_0, Mark::Highlight, &rects, hb, &AnnotStyle::highlight());
+        let hbody = String::from_utf8(h.raw).unwrap();
+        assert_eq!(hbody.matches("f\n").count(), 2, "must emit 2 separate fills: {hbody}");
     }
 }

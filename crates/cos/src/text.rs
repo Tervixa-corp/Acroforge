@@ -24,7 +24,12 @@ pub fn decode_text_string(bytes: &[u8]) -> String {
 
 /// Encode a string so any conforming reader decodes it back exactly.
 pub fn encode_text_string(text: &str) -> Vec<u8> {
-    if text.is_ascii() {
+    // Bytes 0x18..=0x1F are remapped to diacritics in PDFDocEncoding, so send
+    // them through UTF-16BE to preserve exact round-tripping.
+    if text
+        .bytes()
+        .all(|b| b < 0x80 && !(0x18..=0x1F).contains(&b))
+    {
         return text.as_bytes().to_vec();
     }
     let mut out = Vec::with_capacity(2 + text.len() * 2);
@@ -205,6 +210,18 @@ mod tests {
         let bytes = encode_text_string("Quarterly Report");
         assert_eq!(bytes, b"Quarterly Report");
         assert_eq!(decode_text_string(&bytes), "Quarterly Report");
+    }
+
+    #[test]
+    fn all_ascii_bytes_round_trip_including_remapped_controls() {
+        for b in 0u8..=0x7F {
+            let s = (b as char).to_string();
+            let encoded = encode_text_string(&s);
+            if (0x18..=0x1F).contains(&b) {
+                assert_eq!(&encoded[..2], &[0xFE, 0xFF], "byte {b:#04x} must use UTF-16BE");
+            }
+            assert_eq!(decode_text_string(&encoded), s, "round-trip failed for byte {b:#04x}");
+        }
     }
 
     #[test]

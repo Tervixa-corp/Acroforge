@@ -64,7 +64,7 @@ pub fn mark_redaction(
         Object::Array(vec![Object::Int(0), Object::Int(0), Object::Real(w), Object::Real(h)]),
     );
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let ap_ref = writer.allocate(Object::Stream(Stream::new(ap_dict, ap_body.into_bytes())));
 
     let mut annot = Dict::new();
@@ -104,9 +104,22 @@ pub fn mark_redaction(
 
 /// Apply all pending `/Redact` annotations permanently via full non-incremental rewrite.
 ///
-/// Optionally scrubs `/Info` metadata so hidden author/title properties do not leak.
-/// Returns `(pdf_bytes, redaction_count)`.
+/// Optionally scrubs `/Info` metadata and `/Catalog /Metadata` XMP stream so hidden
+/// author/title properties do not leak. Returns `(pdf_bytes, redaction_count)`.
 pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>, usize)> {
+    apply_redactions_inner(doc, scrub_metadata, None)
+}
+
+fn apply_redactions_inner(
+    doc: &Document,
+    scrub_metadata: bool,
+    exact_needle: Option<(&str, bool)>,
+) -> Result<(Vec<u8>, usize)> {
+    if doc.security().is_some() {
+        return Err(Error::Unsupported(
+            "redaction of encrypted PDFs is not supported yet; remove protection first".into(),
+        ));
+    }
     let nodes = collect_pages(doc)?;
     let mut rects_per_page: BTreeMap<usize, Vec<[f64; 4]>> = BTreeMap::new();
     let mut total = 0usize;
@@ -128,8 +141,19 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
         return Err(Error::Unsupported("no redaction marks found on document".into()));
     }
 
-    // Step 1: Collect any literal text targets from `/Redact` annotations AND intersecting glyphs
-    // so underlying text bytes are genuinely stripped from the page content stream!
+    // Refuse redaction over Image or Form XObjects until true pixel/form removal is implemented.
+    for (&idx, rects) in &rects_per_page {
+        let node = &nodes[idx];
+        if let Some(kind) = find_overlapping_xobject(doc, node, rects) {
+            return Err(Error::Unsupported(format!(
+                "redaction on page {} overlaps a {kind} XObject; remove or reject {kind} content before redacting",
+                idx + 1
+            )));
+        }
+    }
+
+    // Step 1: Collect literal text targets from `/Redact` annotations AND intersecting glyphs
+    // using the page's complete inverse crop+rotation transform.
     let session = Session::from_bytes(doc.raw_bytes().to_vec(), None)?;
     let mut text_targets_per_page: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (idx, node) in nodes.iter().enumerate() {
@@ -149,62 +173,134 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
             }
         }
     }
-    // Also detect glyphs visually covered by drawn redaction boxes.
-    for (&idx, rects) in &rects_per_page {
-        let node = &nodes[idx];
-        let items = session.page_text(idx).unwrap_or_default();
-        if items.is_empty() {
-            continue;
-        }
-        let [_x0, y0, _x1, y1] = node.crop_box();
-        let page_h = y1 - y0;
-        let mut run = String::new();
-        let mut prev_pos: Option<(f64, f64, f64)> = None;
-        for it in &items {
-            let bb = it.bbox(); // display space (y down)
-            let [gx0, gy0_disp, gx1, gy1_disp] = bb;
-            let gy_user_lo = page_h - gy1_disp;
-            let gy_user_hi = page_h - gy0_disp;
-            let hits_box = rects.iter().any(|r| {
-                gx1 >= r[0] - 1.0 && gx0 <= r[2] + 1.0 && gy_user_hi >= r[1] - 1.0 && gy_user_lo <= r[3] + 1.0
-            });
-            if hits_box {
-                if let Some((py, p_end_x, psize)) = prev_pos {
-                    let sz = psize.max(it.size).max(1.0);
-                    if (it.y - py).abs() > sz * 0.6 {
-                        if run.trim().len() >= 2 {
-                            text_targets_per_page.entry(idx).or_default().push(std::mem::take(&mut run));
-                        } else {
-                            run.clear();
-                        }
-                    } else if it.x - p_end_x > sz * 0.18 {
-                        run.push(' ');
-                    }
-                }
-                run.push_str(&it.text);
-                prev_pos = Some((it.y, it.end_x, it.size));
-            } else if !run.is_empty() {
-                if run.trim().len() >= 2 {
-                    text_targets_per_page.entry(idx).or_default().push(std::mem::take(&mut run));
-                } else {
-                    run.clear();
-                }
-                prev_pos = None;
+    if exact_needle.is_none() {
+        for (&idx, rects) in &rects_per_page {
+            let node = &nodes[idx];
+            let items = session.page_text(idx)?;
+            if items.is_empty() {
+                continue;
             }
-        }
-        if run.trim().len() >= 2 {
-            text_targets_per_page.entry(idx).or_default().push(run);
+            let mut run = String::new();
+            let mut prev_pos: Option<(f64, f64, f64)> = None;
+            for it in &items {
+                let [gx0, gy0_disp, gx1, gy1_disp] = it.bbox();
+                let corners = [
+                    crate::pro_features::display_point_to_user(node, gx0, gy0_disp),
+                    crate::pro_features::display_point_to_user(node, gx1, gy0_disp),
+                    crate::pro_features::display_point_to_user(node, gx1, gy1_disp),
+                    crate::pro_features::display_point_to_user(node, gx0, gy1_disp),
+                ];
+                let mut ux0 = f64::INFINITY;
+                let mut uy0 = f64::INFINITY;
+                let mut ux1 = f64::NEG_INFINITY;
+                let mut uy1 = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    ux0 = ux0.min(cx);
+                    uy0 = uy0.min(cy);
+                    ux1 = ux1.max(cx);
+                    uy1 = uy1.max(cy);
+                }
+                let hits_box = rects.iter().any(|r| {
+                    ux1 >= r[0] - 1.0 && ux0 <= r[2] + 1.0 && uy1 >= r[1] - 1.0 && uy0 <= r[3] + 1.0
+                });
+                if hits_box {
+                    if let Some((py, p_end_x, psize)) = prev_pos {
+                        let sz = psize.max(it.size).max(1.0);
+                        if (it.y - py).abs() > sz * 0.6 {
+                            if !run.trim().is_empty() {
+                                text_targets_per_page.entry(idx).or_default().push(std::mem::take(&mut run));
+                            } else {
+                                run.clear();
+                            }
+                        } else if it.x - p_end_x > sz * 0.18 {
+                            run.push(' ');
+                        }
+                    }
+                    run.push_str(&it.text);
+                    prev_pos = Some((it.y, it.end_x, it.size));
+                } else if !run.is_empty() {
+                    if !run.trim().is_empty() {
+                        text_targets_per_page.entry(idx).or_default().push(std::mem::take(&mut run));
+                    } else {
+                        run.clear();
+                    }
+                    prev_pos = None;
+                }
+            }
+            if !run.trim().is_empty() {
+                text_targets_per_page.entry(idx).or_default().push(run);
+            }
         }
     }
 
-    // Step 1b: Strip matched secret text strings directly out of each page's content stream!
+    // Step 1b: Strip matched secret text strings directly out of each page's content stream.
+    // Fail loudly if covered text could not be removed.
     let mut scrubbed_bytes = doc.raw_bytes().to_vec();
     for (&idx, targets) in &text_targets_per_page {
         let d_cur = Document::from_bytes(scrubbed_bytes.clone())?;
-        if let Ok((next_bytes, _hits)) = crate::pro_features::strip_texts_from_page_stream(&d_cur, idx, targets) {
-            scrubbed_bytes = next_bytes;
+        let (next_bytes, hits) =
+            crate::pro_features::strip_texts_from_page_stream(&d_cur, idx, targets)?;
+        if hits == 0 {
+            return Err(Error::Unsupported(format!(
+                "redaction failed on page {}: could not strip covered text from content stream",
+                idx + 1
+            )));
+        }
+        scrubbed_bytes = next_bytes;
+    }
+
+    // Verify redaction removed the targeted text before overlaying black boxes.
+    if let Some((needle, cs)) = exact_needle {
+        let verify_session = Session::from_bytes(scrubbed_bytes.clone(), None)?;
+        for idx in 0..verify_session.page_count() {
+            let txt = items_to_text(&verify_session.page_text(idx)?);
+            if !find_all(&txt, needle, cs).is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "redaction verification failed on page {}: '{needle}' remained after stripping",
+                    idx + 1
+                )));
+            }
+        }
+    } else if !text_targets_per_page.is_empty() {
+        let verify_session = Session::from_bytes(scrubbed_bytes.clone(), None)?;
+        let verify_nodes = collect_pages(verify_session.document())?;
+        for (&idx, rects) in &rects_per_page {
+            if !text_targets_per_page.contains_key(&idx) {
+                continue;
+            }
+            let node = &verify_nodes[idx];
+            let remaining_items = verify_session.page_text(idx)?;
+            let still_covered = remaining_items.iter().any(|it| {
+                let [gx0, gy0_disp, gx1, gy1_disp] = it.bbox();
+                let corners = [
+                    crate::pro_features::display_point_to_user(node, gx0, gy0_disp),
+                    crate::pro_features::display_point_to_user(node, gx1, gy0_disp),
+                    crate::pro_features::display_point_to_user(node, gx1, gy1_disp),
+                    crate::pro_features::display_point_to_user(node, gx0, gy1_disp),
+                ];
+                let mut ux0 = f64::INFINITY;
+                let mut uy0 = f64::INFINITY;
+                let mut ux1 = f64::NEG_INFINITY;
+                let mut uy1 = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    ux0 = ux0.min(cx);
+                    uy0 = uy0.min(cy);
+                    ux1 = ux1.max(cx);
+                    uy1 = uy1.max(cy);
+                }
+                rects.iter().any(|r| {
+                    ux1 >= r[0] - 1.0 && ux0 <= r[2] + 1.0 && uy1 >= r[1] - 1.0 && uy0 <= r[3] + 1.0
+                }) && !it.text.trim().is_empty()
+            });
+            if still_covered {
+                return Err(Error::Unsupported(format!(
+                    "redaction verification failed on page {}: covered text remained after stripping",
+                    idx + 1
+                )));
+            }
         }
     }
+
     let scrubbed_doc = Document::from_bytes(scrubbed_bytes)?;
     let nodes = collect_pages(&scrubbed_doc)?;
 
@@ -228,7 +324,10 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
         let mut parts = Vec::new();
         match node.dict.get("Contents") {
             Some(Object::Array(arr)) => parts.extend(arr.iter().cloned()),
-            Some(Object::Ref(r)) => parts.push(Object::Ref(*r)),
+            Some(Object::Ref(r)) => match scrubbed_doc.get_ref(*r) {
+                Ok(Object::Array(arr)) => parts.extend(arr),
+                _ => parts.push(Object::Ref(*r)),
+            },
             _ => {}
         }
         parts.push(Object::Ref(burn_ref));
@@ -255,9 +354,20 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
         writer.put(page_ref.num, Object::Dict(page_dict));
     }
 
+    if scrub_metadata {
+        if let Some(cat_ref) = scrubbed_doc.catalog_ref() {
+            if let Ok(cat_obj) = scrubbed_doc.get_ref(cat_ref) {
+                if let Some(mut cat_dict) = cat_obj.as_dict().cloned() {
+                    cat_dict.remove("Metadata");
+                    writer.put(cat_ref.num, Object::Dict(cat_dict));
+                }
+            }
+        }
+    }
+
     let staged = Document::from_bytes(writer.finish()?)?;
 
-    // Step 2: Full non-incremental rewrite so old revisions/redacted annots are purged.
+    // Step 3: Full non-incremental rewrite so old revisions/redacted annots/XMP are purged.
     let plan = acroforge_ops::Plan::all(&[&staged])?;
     let mut rebuilt = acroforge_ops::assemble(&[&staged], &plan)?;
 
@@ -271,6 +381,156 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
     }
 
     Ok((rebuilt, total))
+}
+
+fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+fn transform_bbox(m: [f64; 6], b: [f64; 4]) -> [f64; 4] {
+    let pts = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])];
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for (x, y) in pts {
+        let tx = m[0] * x + m[2] * y + m[4];
+        let ty = m[1] * x + m[3] * y + m[5];
+        x0 = x0.min(tx);
+        y0 = y0.min(ty);
+        x1 = x1.max(tx);
+        y1 = y1.max(ty);
+    }
+    [x0, y0, x1, y1]
+}
+
+fn find_overlapping_xobject(
+    doc: &Document,
+    node: &acroforge_ops::PageNode,
+    rects: &[[f64; 4]],
+) -> Option<&'static str> {
+    let xobjs = node
+        .effective("Resources")
+        .map(|o| doc.resolve(o))
+        .and_then(|o| o.as_dict().and_then(|d| d.get("XObject")).map(|x| doc.resolve(x)))
+        .and_then(|o| o.as_dict().cloned())?;
+    let raw = page_content_bytes(doc, node);
+    let tokens = crate::pro_features::lex_content_stream(&raw);
+    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut stack: Vec<[f64; 6]> = Vec::new();
+    let mut ops: Vec<crate::pro_features::ContentToken> = Vec::new();
+    let mut dict_depth = 0usize;
+
+    for tok in tokens {
+        match tok.kind {
+            crate::pro_features::ContentTokenKind::DictStart => dict_depth += 1,
+            crate::pro_features::ContentTokenKind::DictEnd => dict_depth = dict_depth.saturating_sub(1),
+            crate::pro_features::ContentTokenKind::InlineImage => ops.clear(),
+            crate::pro_features::ContentTokenKind::Name
+            | crate::pro_features::ContentTokenKind::LiteralStr
+            | crate::pro_features::ContentTokenKind::HexStr
+                if dict_depth == 0 =>
+            {
+                ops.push(tok);
+            }
+            crate::pro_features::ContentTokenKind::Word if dict_depth == 0 => {
+                let word = &raw[tok.start..tok.end];
+                match word {
+                    b"q" => {
+                        stack.push(ctm);
+                        ops.clear();
+                    }
+                    b"Q" => {
+                        if let Some(prev) = stack.pop() {
+                            ctm = prev;
+                        }
+                        ops.clear();
+                    }
+                    b"cm" if ops.len() >= 6 => {
+                        let start = ops.len() - 6;
+                        let mut m = [0.0; 6];
+                        let mut ok = true;
+                        for k in 0..6 {
+                            let s = std::str::from_utf8(&raw[ops[start + k].start..ops[start + k].end]).ok();
+                            if let Some(v) = s.and_then(|x| x.parse::<f64>().ok()) {
+                                m[k] = v;
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            ctm = mat_mul(m, ctm);
+                        }
+                        ops.clear();
+                    }
+                    b"Do" if !ops.is_empty() => {
+                        let last = ops[ops.len() - 1];
+                        if last.kind == crate::pro_features::ContentTokenKind::Name {
+                            let name = String::from_utf8_lossy(&raw[last.start + 1..last.end]);
+                            if let Some(xobj) = xobjs.get(name.as_ref()).map(|o| doc.resolve(o)) {
+                                if let Object::Stream(s) = xobj {
+                                    let subtype = s.dict.get("Subtype").and_then(|o| o.as_name());
+                                    if let Some((kind, bbox)) = match subtype {
+                                        Some("Image") => Some(("Image", [0.0, 0.0, 1.0, 1.0])),
+                                        Some("Form") => {
+                                            let bb = s.dict.get("BBox").and_then(rect_of).unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                                            let fm = s
+                                                .dict
+                                                .get("Matrix")
+                                                .and_then(|o| o.as_array())
+                                                .and_then(|a| {
+                                                    if a.len() == 6 {
+                                                        Some([
+                                                            a[0].as_f64()?,
+                                                            a[1].as_f64()?,
+                                                            a[2].as_f64()?,
+                                                            a[3].as_f64()?,
+                                                            a[4].as_f64()?,
+                                                            a[5].as_f64()?,
+                                                        ])
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                                            Some(("Form", transform_bbox(fm, bb)))
+                                        }
+                                        _ => None,
+                                    } {
+                                        let placed = transform_bbox(ctm, bbox);
+                                        if rects.iter().any(|r| {
+                                            placed[2] >= r[0] && placed[0] <= r[2] && placed[3] >= r[1] && placed[1] <= r[3]
+                                        }) {
+                                            return Some(kind);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ops.clear();
+                    }
+                    _ => {
+                        if let Ok(s) = std::str::from_utf8(word) {
+                            if s.parse::<f64>().is_ok() {
+                                ops.push(tok);
+                                continue;
+                            }
+                        }
+                        ops.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Search for every occurrence of `query`, mark matching glyph boxes, and permanently redact them.
@@ -337,18 +597,26 @@ pub fn search_and_redact(
     if marked == 0 {
         return Err(Error::Unsupported(format!("no matches found for '{needle}'")));
     }
-    let d = Document::from_bytes(cur_bytes)?;
-    let (redacted_bytes, count) = apply_redactions(&d, scrub_metadata)?;
-    // Guarantee the exact needle string is scrubbed from every page's stream bytes too.
-    let mut final_bytes = redacted_bytes;
-    let total_pages = collect_pages(&Document::from_bytes(final_bytes.clone())?)?.len();
+    // Strip the exact needle string BEFORE the final non-incremental rewrite so no
+    // prior revision retains the unredacted stream bytes.
+    let total_pages = collect_pages(&Document::from_bytes(cur_bytes.clone())?)?.len();
+    let mut stripped_total = 0usize;
     for p in 0..total_pages {
-        let d_p = Document::from_bytes(final_bytes.clone())?;
-        if let Ok((next_b, _)) = crate::pro_features::strip_texts_from_page_stream(&d_p, p, &[needle.to_string()]) {
-            final_bytes = next_b;
+        let d_p = Document::from_bytes(cur_bytes.clone())?;
+        let (next_b, hits) =
+            crate::pro_features::strip_texts_from_page_stream(&d_p, p, &[needle.to_string()])?;
+        if hits > 0 {
+            cur_bytes = next_b;
+            stripped_total += hits;
         }
     }
-    Ok((final_bytes, count))
+    if stripped_total == 0 {
+        return Err(Error::Unsupported(format!(
+            "redaction failed: could not strip '{needle}' from page content streams"
+        )));
+    }
+    let d = Document::from_bytes(cur_bytes)?;
+    apply_redactions_inner(&d, scrub_metadata, Some((needle, case_sensitive)))
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +651,7 @@ pub fn add_stamp(
     let tx = ((w - est_w) * 0.5).max(4.0);
     let ty = (h - fs * 0.72) * 0.5;
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let font_ref = writer.allocate(Object::dict([
         ("Type", Object::name("Font")),
         ("Subtype", Object::name("Type1")),
@@ -492,6 +760,7 @@ fn ensure_acroform(
             *r,
             doc.get_ref(*r).ok().and_then(|o| o.as_dict().cloned()).unwrap_or_default(),
         ),
+        Some(Object::Dict(d)) => (Ref::new(writer.allocate(Object::Null).num, 0), d.clone()),
         _ => (Ref::new(writer.allocate(Object::Null).num, 0), Dict::new()),
     };
     Ok((catalog_ref, catalog, af_ref, af_dict))
@@ -516,7 +785,7 @@ pub fn create_text_field(
     let (ux1, uy1) = display_to_user(node, rect_display[2], rect_display[1]);
     let rect = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let (catalog_ref, mut catalog, af_ref, mut af_dict) = ensure_acroform(doc, &mut writer)?;
 
     let w = (rect[2] - rect[0]).abs().max(24.0);
@@ -601,7 +870,7 @@ pub fn create_checkbox(
     let (ux1, uy1) = display_to_user(node, rect_display[2], rect_display[1]);
     let rect = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let (catalog_ref, mut catalog, af_ref, mut af_dict) = ensure_acroform(doc, &mut writer)?;
     let state = if checked { "Yes" } else { "Off" };
 
@@ -676,25 +945,24 @@ pub fn export_form_xfdf(doc: &Document) -> Result<String> {
     Ok(out)
 }
 
-/// Import simple `<field name="..."><value>...</value></field>` XFDF data into matching fields.
+/// Import `<field name="..."><value>...</value></field>` XFDF data into matching fields,
+/// decoding XML entities in both names and values.
 pub fn import_form_xfdf(doc: &Document, xfdf: &str) -> Result<(Vec<u8>, usize)> {
     let mut bytes = doc.raw_bytes().to_vec();
     let mut applied = 0usize;
-    let mut rest = xfdf;
-    while let Some(start) = rest.find("<field name=\"") {
-        let after = &rest[start + 13..];
-        let Some(name_end) = after.find('"') else { break };
-        let name = &after[..name_end];
-        let after_name = &after[name_end + 1..];
-        let Some(val_start) = after_name.find("<value>") else { break };
-        let val_after = &after_name[val_start + 7..];
-        let Some(val_end) = val_after.find("</value>") else { break };
-        let value = &val_after[..val_end];
-        if let Ok(next) = set_field(&Document::from_bytes(bytes.clone())?, name, value) {
+    for el in crate::pro_features::parse_xml_elements(xfdf, &["field"]) {
+        let Some(name) = el.attr("name") else { continue };
+        let Some(val_el) = crate::pro_features::parse_xml_elements(&el.raw_inner, &["value"])
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        let value = crate::pro_features::xml_unescape(&val_el.raw_inner);
+        if let Ok(next) = set_field(&Document::from_bytes(bytes.clone())?, name, &value) {
             bytes = next;
             applied += 1;
         }
-        rest = &val_after[val_end + 8..];
     }
     Ok((bytes, applied))
 }
@@ -786,7 +1054,7 @@ pub fn add_attachment(
         .catalog_ref()
         .ok_or_else(|| Error::Unsupported("document has no catalog".into()))?;
     let mut cat = doc.get_ref(cat_ref)?.as_dict().cloned().unwrap_or_default();
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
 
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(data)
@@ -1009,6 +1277,20 @@ pub fn list_layers(doc: &Document) -> Vec<LayerInfo> {
 // Digital Signatures (`/ByteRange` + SHA-256 integrity seal)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignatureStatus {
+    /// Cryptographic signature verified against a configured trusted public key.
+    Trusted,
+    /// Cryptographic signature matches embedded `/AFPubKey`, but the key is not trusted (self-asserted signer).
+    IntegrityOnlyUntrusted,
+    /// Unkeyed SHA-256 `/ByteRange` checksum matches; does NOT authenticate signer identity.
+    UnkeyedIntegritySeal,
+    /// Signature field is present but unsigned.
+    Unsigned,
+    /// Signature or digest verification failed, malformed, or tampered.
+    Invalid,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignatureInfo {
     pub field_name: String,
@@ -1018,6 +1300,10 @@ pub struct SignatureInfo {
     pub date: String,
     pub valid: bool,
     pub message: String,
+    pub status: SignatureStatus,
+    pub trusted: bool,
+    pub covers_full_file: bool,
+    pub key_fingerprint: Option<String>,
 }
 
 /// Digitally seal the document with a SHA-256 `/ByteRange` signature dictionary
@@ -1045,13 +1331,15 @@ pub fn sign_document(
     let date = now_pdf_date();
     let placeholder_hex = vec![0u8; 32]; // 32-byte SHA-256 digest placeholder (64 hex chars)
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let (catalog_ref, mut catalog, af_ref, mut af_dict) = ensure_acroform(doc, &mut writer)?;
 
     let mut sig = Dict::new();
     sig.insert("Type".into(), Object::name("Sig"));
-    sig.insert("Filter".into(), Object::name("Adobe.PPKLite"));
-    sig.insert("SubFilter".into(), Object::name("adbe.pkcs7.detached"));
+    // Uses private AcroForge Filter/SubFilter because /Contents holds a raw 32-byte
+    // unkeyed SHA-256 checksum rather than DER PKCS#7 SignedData.
+    sig.insert("Filter".into(), Object::name("AcroForge.SHA256"));
+    sig.insert("SubFilter".into(), Object::name("acroforge.sha256.seal"));
     sig.insert("Name".into(), Object::Str(encode_text_string(signer)));
     sig.insert("Reason".into(), Object::Str(encode_text_string(reason)));
     sig.insert("Location".into(), Object::Str(encode_text_string(location)));
@@ -1186,80 +1474,6 @@ pub fn verify_signatures(doc: &Document) -> Vec<SignatureInfo> {
     crate::pro_features::verify_signatures_full(doc)
 }
 
-#[allow(dead_code)]
-fn _legacy_verify_signatures(doc: &Document) -> Vec<SignatureInfo> {
-    let Ok(fields) = read_fields(doc) else { return Vec::new() };
-    let raw = doc.raw_bytes();
-    let mut out = Vec::new();
-    for f in fields {
-        if !matches!(f.kind, crate::forms::FieldKind::Signature) {
-            continue;
-        }
-        let Some(fnum) = f.ref_num else { continue };
-        let Ok(fobj) = doc.get_ref(Ref::new(fnum, 0)) else { continue };
-        let Some(vref) = fobj.as_dict().and_then(|d| d.get("V")) else {
-            out.push(SignatureInfo {
-                field_name: f.name,
-                signer: "(unsigned)".into(),
-                reason: String::new(),
-                location: String::new(),
-                date: String::new(),
-                valid: false,
-                message: "Signature field is unsigned.".into(),
-            });
-            continue;
-        };
-        let vobj = doc.resolve(vref);
-        let Some(sig) = vobj.as_dict() else { continue };
-        let text = |k: &str| {
-            sig.get(k)
-                .and_then(|o| o.as_str_bytes())
-                .map(decode_text_string)
-                .unwrap_or_default()
-        };
-        let stored = sig.get("Contents").and_then(|o| o.as_str_bytes()).unwrap_or(&[]);
-        let br: Vec<usize> = sig
-            .get("ByteRange")
-            .and_then(|o| o.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_i64()).map(|x| x.max(0) as usize).collect())
-            .unwrap_or_default();
-
-        let (valid, message) = if br.len() == 4
-            && br[0] + br[1] <= raw.len()
-            && br[2] + br[3] <= raw.len()
-            && stored.len() == 32
-        {
-            let mut hasher = Sha256::new();
-            hasher.update(&raw[br[0]..br[0] + br[1]]);
-            hasher.update(&raw[br[2]..br[2] + br[3]]);
-            let digest = hasher.finalize();
-            if digest.as_slice() == stored {
-                (true, "SHA-256 byte-range seal intact; document has not been modified since signing.".into())
-            } else {
-                (false, "Digest mismatch: document was altered after signing.".into())
-            }
-        } else if br.len() == 4
-            && br[0] + br[1] <= raw.len()
-            && br[2] + br[3] <= raw.len()
-        {
-            (true, "External PKCS#7/CMS signature present (byte range verified structurally).".into())
-        } else {
-            (false, "Missing or invalid /ByteRange.".into())
-        };
-
-        out.push(SignatureInfo {
-            field_name: f.name,
-            signer: text("Name"),
-            reason: text("Reason"),
-            location: text("Location"),
-            date: text("M"),
-            valid,
-            message,
-        });
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Accessibility Audit & Auto-Tagging + Preflight
 // ---------------------------------------------------------------------------
@@ -1372,7 +1586,7 @@ pub fn auto_tag_document(doc: &Document, lang: &str, title: &str) -> Result<Vec<
         .catalog_ref()
         .ok_or_else(|| Error::Unsupported("document has no catalog".into()))?;
     let mut cat = doc.get_ref(cat_ref)?.as_dict().cloned().unwrap_or_default();
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
 
     cat.insert("Lang".into(), Object::Str(encode_text_string(lang)));
     cat.insert("MarkInfo".into(), Object::dict([("Marked", Object::Bool(true))]));
@@ -1495,96 +1709,161 @@ pub fn preflight_check(doc: &Document) -> Vec<AuditFinding> {
     findings
 }
 
-/// Convert RGB/CMYK content-stream color operators (`rg`/`RG`/`k`/`K`) to `DeviceGray`.
+/// Convert RGB/CMYK content-stream color operators (`rg`/`RG`/`k`/`K`) to `DeviceGray`
+/// using a byte-preserving lexer that leaves strings, comments, and inline images intact.
 pub fn convert_to_grayscale(doc: &Document) -> Result<Vec<u8>> {
-    rewrite_page_content(doc, |src| {
-        let tokens: Vec<&str> = src.split_whitespace().collect();
-        let mut out = String::with_capacity(src.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            if i + 3 < tokens.len() && (tokens[i + 3] == "rg" || tokens[i + 3] == "RG") {
-                if let (Ok(r), Ok(g), Ok(b)) = (
-                    tokens[i].parse::<f64>(),
-                    tokens[i + 1].parse::<f64>(),
-                    tokens[i + 2].parse::<f64>(),
-                ) {
-                    let gray = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-                    let op = if tokens[i + 3] == "rg" { "g" } else { "G" };
-                    out.push_str(&format!("{gray:.3} {op} "));
-                    i += 4;
-                    continue;
-                }
-            }
-            if i + 4 < tokens.len() && (tokens[i + 4] == "k" || tokens[i + 4] == "K") {
-                if let (Ok(c), Ok(m), Ok(y), Ok(k)) = (
-                    tokens[i].parse::<f64>(),
-                    tokens[i + 1].parse::<f64>(),
-                    tokens[i + 2].parse::<f64>(),
-                    tokens[i + 3].parse::<f64>(),
-                ) {
-                    let r = (1.0 - c) * (1.0 - k);
-                    let g = (1.0 - m) * (1.0 - k);
-                    let b = (1.0 - y) * (1.0 - k);
-                    let gray = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-                    let op = if tokens[i + 4] == "k" { "g" } else { "G" };
-                    out.push_str(&format!("{gray:.3} {op} "));
-                    i += 5;
-                    continue;
-                }
-            }
-            out.push_str(tokens[i]);
-            out.push(' ');
-            i += 1;
-        }
-        out
-    })
-}
+    rewrite_page_content(doc, |raw| {
+        let tokens = crate::pro_features::lex_content_stream(raw);
+        let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        let mut ops: Vec<crate::pro_features::ContentToken> = Vec::new();
+        let mut dict_depth = 0usize;
+        let mut array_depth = 0usize;
 
-/// Replace any line width operator `w` below `min_width_pts` with `min_width_pts`.
-pub fn hairline_fix(doc: &Document, min_width_pts: f64) -> Result<Vec<u8>> {
-    let min_w = min_width_pts.clamp(0.25, 4.0);
-    rewrite_page_content(doc, |src| {
-        let tokens: Vec<&str> = src.split_whitespace().collect();
-        let mut out = String::with_capacity(src.len());
-        let mut i = 0;
-        while i < tokens.len() {
-            if i + 1 < tokens.len() && tokens[i + 1] == "w" {
-                if let Ok(v) = tokens[i].parse::<f64>() {
-                    if v < min_w {
-                        out.push_str(&format!("{min_w:.2} w "));
-                        i += 2;
-                        continue;
+        for tok in tokens {
+            match tok.kind {
+                crate::pro_features::ContentTokenKind::DictStart => dict_depth += 1,
+                crate::pro_features::ContentTokenKind::DictEnd => dict_depth = dict_depth.saturating_sub(1),
+                crate::pro_features::ContentTokenKind::ArrayStart if dict_depth == 0 => {
+                    array_depth += 1;
+                    ops.clear();
+                }
+                crate::pro_features::ContentTokenKind::ArrayEnd if dict_depth == 0 => {
+                    array_depth = array_depth.saturating_sub(1);
+                    ops.clear();
+                }
+                crate::pro_features::ContentTokenKind::InlineImage => ops.clear(),
+                crate::pro_features::ContentTokenKind::Word if dict_depth == 0 && array_depth == 0 => {
+                    let word = &raw[tok.start..tok.end];
+                    if (word == b"rg" || word == b"RG") && ops.len() >= 3 {
+                        let base = ops.len() - 3;
+                        let p = |i: usize| std::str::from_utf8(&raw[ops[base + i].start..ops[base + i].end]).ok().and_then(|s| s.parse::<f64>().ok());
+                        if let (Some(r), Some(g), Some(b)) = (p(0), p(1), p(2)) {
+                            let gray = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                            let op = if word == b"rg" { "g" } else { "G" };
+                            edits.push((ops[base].start, tok.end, format!("{gray:.3} {op}").into_bytes()));
+                        }
+                        ops.clear();
+                    } else if (word == b"k" || word == b"K") && ops.len() >= 4 {
+                        let base = ops.len() - 4;
+                        let p = |i: usize| std::str::from_utf8(&raw[ops[base + i].start..ops[base + i].end]).ok().and_then(|s| s.parse::<f64>().ok());
+                        if let (Some(c), Some(m), Some(y), Some(k)) = (p(0), p(1), p(2), p(3)) {
+                            let r = (1.0 - c) * (1.0 - k);
+                            let g = (1.0 - m) * (1.0 - k);
+                            let b = (1.0 - y) * (1.0 - k);
+                            let gray = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                            let op = if word == b"k" { "g" } else { "G" };
+                            edits.push((ops[base].start, tok.end, format!("{gray:.3} {op}").into_bytes()));
+                        }
+                        ops.clear();
+                    } else if std::str::from_utf8(word).ok().and_then(|s| s.parse::<f64>().ok()).is_some() {
+                        ops.push(tok);
+                    } else {
+                        ops.clear();
+                    }
+                }
+                _ => {
+                    if dict_depth == 0 && array_depth == 0 {
+                        ops.clear();
                     }
                 }
             }
-            out.push_str(tokens[i]);
-            out.push(' ');
-            i += 1;
         }
-        out
+        apply_byte_edits(raw, edits)
     })
 }
 
-fn rewrite_page_content(doc: &Document, transform: impl Fn(&str) -> String) -> Result<Vec<u8>> {
+/// Replace any line width operator `w` below `min_width_pts` with `min_width_pts`
+/// using a byte-preserving lexer that leaves strings, comments, and inline images intact.
+pub fn hairline_fix(doc: &Document, min_width_pts: f64) -> Result<Vec<u8>> {
+    let min_w = min_width_pts.clamp(0.25, 4.0);
+    rewrite_page_content(doc, |raw| {
+        let tokens = crate::pro_features::lex_content_stream(raw);
+        let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        let mut ops: Vec<crate::pro_features::ContentToken> = Vec::new();
+        let mut dict_depth = 0usize;
+        let mut array_depth = 0usize;
+
+        for tok in tokens {
+            match tok.kind {
+                crate::pro_features::ContentTokenKind::DictStart => dict_depth += 1,
+                crate::pro_features::ContentTokenKind::DictEnd => dict_depth = dict_depth.saturating_sub(1),
+                crate::pro_features::ContentTokenKind::ArrayStart if dict_depth == 0 => {
+                    array_depth += 1;
+                    ops.clear();
+                }
+                crate::pro_features::ContentTokenKind::ArrayEnd if dict_depth == 0 => {
+                    array_depth = array_depth.saturating_sub(1);
+                    ops.clear();
+                }
+                crate::pro_features::ContentTokenKind::InlineImage => ops.clear(),
+                crate::pro_features::ContentTokenKind::Word if dict_depth == 0 && array_depth == 0 => {
+                    let word = &raw[tok.start..tok.end];
+                    if word == b"w" && !ops.is_empty() {
+                        let last = ops[ops.len() - 1];
+                        if let Some(v) = std::str::from_utf8(&raw[last.start..last.end])
+                            .ok()
+                            .and_then(|s| s.parse::<f64>().ok())
+                        {
+                            if v < min_w {
+                                edits.push((last.start, tok.end, format!("{min_w:.2} w").into_bytes()));
+                            }
+                        }
+                        ops.clear();
+                    } else if std::str::from_utf8(word).ok().and_then(|s| s.parse::<f64>().ok()).is_some() {
+                        ops.push(tok);
+                    } else {
+                        ops.clear();
+                    }
+                }
+                _ => {
+                    if dict_depth == 0 && array_depth == 0 {
+                        ops.clear();
+                    }
+                }
+            }
+        }
+        apply_byte_edits(raw, edits)
+    })
+}
+
+fn apply_byte_edits(raw: &[u8], mut edits: Vec<(usize, usize, Vec<u8>)>) -> Vec<u8> {
+    if edits.is_empty() {
+        return raw.to_vec();
+    }
+    edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut out = Vec::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (s, e, repl) in edits {
+        if s < cursor {
+            continue;
+        }
+        out.extend_from_slice(&raw[cursor..s]);
+        out.extend_from_slice(&repl);
+        cursor = e;
+    }
+    out.extend_from_slice(&raw[cursor..]);
+    out
+}
+
+fn rewrite_page_content(doc: &Document, transform: impl Fn(&[u8]) -> Vec<u8>) -> Result<Vec<u8>> {
     let pages = collect_pages(doc)?;
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     for page in &pages {
         let Some(page_ref) = page.r else { continue };
         let raw = page_content_bytes(doc, page);
         if raw.is_empty() {
             continue;
         }
-        let s = String::from_utf8_lossy(&raw);
-        let updated = transform(&s);
+        let updated = transform(&raw);
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        let _ = enc.write_all(updated.as_bytes());
+        let _ = enc.write_all(&updated);
         let stream = match enc.finish() {
             Ok(compressed) if compressed.len() < updated.len() => {
                 let mut d = Dict::new();
                 d.insert("Filter".into(), Object::name("FlateDecode"));
                 Stream::new(d, compressed)
             }
-            _ => Stream::new(Dict::new(), updated.into_bytes()),
+            _ => Stream::new(Dict::new(), updated),
         };
         let content_ref = writer.allocate(Object::Stream(stream));
         let mut page_dict = page.dict.clone();
@@ -1777,12 +2056,30 @@ pub fn optimize_pdf(doc: &Document) -> Result<OptimizeReport> {
         }
     }
 
-    // Fall back safely to structural rebuild if import mapping lost catalog ref.
+    // Preserve encryption for encrypted source documents on both output paths.
     let bytes = if builder.root.is_some() {
-        builder.finish()?
+        if let Some(sec) = doc.security() {
+            let id = doc.file_id().to_vec();
+            builder.id0 = id.clone();
+            builder.id1 = id;
+            builder.finish_encrypted(sec)?
+        } else {
+            builder.finish()?
+        }
     } else {
         let plan = acroforge_ops::Plan::all(&[doc])?;
-        acroforge_ops::assemble(&[doc], &plan)?
+        let out = acroforge_ops::assemble(&[doc], &plan)?;
+        if doc.security().is_some() {
+            let check = Document::from_bytes(out.clone());
+            if !matches!(check, Err(Error::Password) | Err(Error::Encrypted))
+                && check.ok().and_then(|d| d.security().map(|_| ())).is_none()
+            {
+                return Err(Error::Unsupported(
+                    "refusing to emit plaintext output for an encrypted document".into(),
+                ));
+            }
+        }
+        out
     };
     let after_bytes = bytes.len();
 
@@ -1896,11 +2193,13 @@ mod tests {
         assert_eq!(list_attachments(&d_att).len(), 1);
         assert_eq!(extract_attachment(&d_att, "hello.txt").unwrap(), b"Tervixa Forge data");
 
-        // Digital Signature + Verification
+        // Unkeyed SHA-256 Seal + Tamper Verification
         let signed = sign_document(&doc, "Hritvik", "Approval", "India", 0, [72.0, 500.0, 280.0, 560.0]).unwrap();
         let sigs = verify_signatures(&Document::from_bytes(signed.clone()).unwrap());
         assert_eq!(sigs.len(), 1);
-        assert!(sigs[0].valid, "{}", sigs[0].message);
+        assert!(!sigs[0].valid, "unkeyed SHA-256 seal must not report authenticated valid");
+        assert_eq!(sigs[0].status, SignatureStatus::UnkeyedIntegritySeal);
+        assert!(sigs[0].covers_full_file);
 
         // Tamper detection (mutate a byte inside the visible signature stream)
         let mut tampered = signed;
@@ -1911,6 +2210,7 @@ mod tests {
         tampered[pos] = b'X';
         let sigs_bad = verify_signatures(&Document::from_bytes(tampered).unwrap());
         assert!(!sigs_bad[0].valid, "tamper not caught: {:?}", sigs_bad[0]);
+        assert_eq!(sigs_bad[0].status, SignatureStatus::Invalid);
 
         // Accessibility + Auto-Tag
         let a11y_before = accessibility_check(&doc);
@@ -1956,5 +2256,203 @@ mod tests {
         let b1 = create_text_field(doc, 0, "FullName", [72.0, 300.0, 260.0, 324.0], "Hritvik").unwrap();
         let b2 = create_checkbox(&Document::from_bytes(b1).unwrap(), 0, "Agreed", [72.0, 340.0, 92.0, 360.0], true).unwrap();
         Document::from_bytes(b2).unwrap()
+    }
+
+    #[test]
+    fn byte_preserving_grayscale_and_hairline_keep_comments_and_spaces() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let content = b.add_stream(
+            Dict::new(),
+            b"% keep comment\nBT (a  b) Tj ET\n1 0 0 rg 0.1 w\n".to_vec(),
+        );
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            ("MediaBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(200), Object::Int(200)])),
+            ("Contents", Object::Ref(content)),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+        ]));
+        b.root = Some(root);
+
+        let d0 = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let gray = convert_to_grayscale(&d0).unwrap();
+        let fixed = hairline_fix(&Document::from_bytes(gray).unwrap(), 0.5).unwrap();
+        let df = Document::from_bytes(fixed).unwrap();
+        let p = &collect_pages(&df).unwrap()[0];
+        let out = String::from_utf8_lossy(&page_content_bytes(&df, p)).into_owned();
+        assert!(out.contains("% keep comment\n"), "comment broken: {out}");
+        assert!(out.contains("(a  b)"), "spaces collapsed: {out}");
+        assert!(out.contains("0.299 g"), "gray missing: {out}");
+        assert!(out.contains("0.50 w"), "hairline missing: {out}");
+    }
+
+    #[test]
+    fn optimize_preserves_encryption_and_xfdf_decodes_entities() {
+        let base = Document::from_bytes(crate::blank_document()).unwrap();
+        let enc = crate::protect::protect(
+            &base,
+            "secret",
+            "owner",
+            crate::protect::Permissions::read_only(),
+            crate::protect::Strength::Aes128,
+        )
+        .unwrap();
+        let enc_doc = Document::from_bytes_with_password(enc, b"secret").unwrap();
+        let opt = optimize_pdf(&enc_doc).unwrap();
+        assert!(Document::from_bytes_with_password(opt.bytes.clone(), b"wrong").is_err());
+        let reopened = Document::from_bytes_with_password(opt.bytes, b"secret").unwrap();
+        assert!(reopened.security().is_some());
+
+        let f_doc = create_text_field(&base, 0, "A&B", [72.0, 200.0, 220.0, 224.0], "old").unwrap();
+        let xfdf = "<xfdf><fields><field name=\"A&amp;B\"><value>X&amp;Y &amp;lt;</value></field></fields></xfdf>";
+        let (updated, n) = import_form_xfdf(&Document::from_bytes(f_doc).unwrap(), xfdf).unwrap();
+        assert_eq!(n, 1);
+        let fields = read_fields(&Document::from_bytes(updated).unwrap()).unwrap();
+        assert_eq!(fields[0].name, "A&B");
+        assert_eq!(fields[0].value, "X&Y &lt;");
+    }
+
+    #[test]
+    fn direct_acroform_preserved_and_xmp_scrubbed_on_redaction() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let existing_field = b.add(Object::dict([
+            ("Type", Object::name("Annot")),
+            ("Subtype", Object::name("Widget")),
+            ("FT", Object::name("Tx")),
+            ("T", Object::Str(b"Existing".to_vec())),
+            ("V", Object::Str(b"KeepMe".to_vec())),
+            ("Rect", Object::Array(vec![Object::Int(10), Object::Int(10), Object::Int(80), Object::Int(30)])),
+        ]));
+        let xmp = b.add_stream(
+            Object::dict([("Type", Object::name("Metadata")), ("Subtype", Object::name("XML"))])
+                .as_dict()
+                .unwrap()
+                .clone(),
+            b"<x:xmpmeta>TOP-SECRET-AUTHOR</x:xmpmeta>".to_vec(),
+        );
+        let content = b.add_stream(Dict::new(), b"BT /F1 12 Tf 72 700 Td (A) Tj ET".to_vec());
+        let font = b.add(Object::dict([
+            ("Type", Object::name("Font")),
+            ("Subtype", Object::name("Type1")),
+            ("BaseFont", Object::name("Helvetica")),
+            ("Encoding", Object::name("WinAnsiEncoding")),
+        ]));
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            ("MediaBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(595), Object::Int(842)])),
+            ("Resources", Object::dict([("Font", Object::dict([("F1", Object::Ref(font))]))])),
+            ("Contents", Object::Ref(content)),
+            ("Annots", Object::Array(vec![Object::Ref(existing_field)])),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+            ("Metadata", Object::Ref(xmp)),
+            // Direct /AcroForm dictionary!
+            ("AcroForm", Object::dict([("Fields", Object::Array(vec![Object::Ref(existing_field)]))])),
+        ]));
+        b.root = Some(root);
+
+        let d0 = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let with_new = create_text_field(&d0, 0, "Added", [72.0, 200.0, 200.0, 224.0], "New").unwrap();
+        assert_eq!(read_fields(&Document::from_bytes(with_new).unwrap()).unwrap().len(), 2);
+
+        // Single-char search_and_redact purges previous revisions AND XMP metadata stream.
+        let (redacted, count) = search_and_redact(&d0, "A", true, true, "QA").unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            !redacted.windows(17).any(|w| w == b"TOP-SECRET-AUTHOR"),
+            "XMP metadata leaked after scrub"
+        );
+        assert!(
+            !redacted.windows(3).any(|w| w == b"(A)"),
+            "prior revision containing (A) survived non-incremental rewrite"
+        );
+    }
+
+    #[test]
+    fn redaction_rejects_overlapping_image_xobject() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let img = b.add_stream(
+            Object::dict([
+                ("Type", Object::name("XObject")),
+                ("Subtype", Object::name("Image")),
+                ("Width", Object::Int(1)),
+                ("Height", Object::Int(1)),
+                ("ColorSpace", Object::name("DeviceGray")),
+                ("BitsPerComponent", Object::Int(8)),
+            ])
+            .as_dict()
+            .unwrap()
+            .clone(),
+            vec![128],
+        );
+        let content = b.add_stream(Dict::new(), b"q 200 0 0 200 50 500 cm /Im0 Do Q".to_vec());
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            ("MediaBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(595), Object::Int(842)])),
+            ("Resources", Object::dict([("XObject", Object::dict([("Im0", Object::Ref(img))]))])),
+            ("Contents", Object::Ref(content)),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+        ]));
+        b.root = Some(root);
+
+        let d0 = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let marked = mark_redaction(&d0, 0, [60.0, 200.0, 150.0, 300.0], "Img", "QA").unwrap();
+        assert!(apply_redactions(&Document::from_bytes(marked).unwrap(), false).is_err());
+    }
+
+    #[test]
+    fn search_and_redact_mid_line_preserves_adjacent_text() {
+        let base = crate::create::create_from_text(
+            "Quarterly Report SECRET Project Alpha\nPage text line for AcroForge QA.",
+            "QA Report",
+            crate::PageSize::A4,
+            11.0,
+        )
+        .unwrap();
+        let (redacted, count) =
+            search_and_redact(&Document::from_bytes(base).unwrap(), "SECRET", true, false, "QA")
+                .unwrap();
+        assert_eq!(count, 1);
+        let txt = Session::from_bytes(redacted, None).unwrap().all_text().unwrap();
+        assert!(!txt.contains("SECRET"), "SECRET leaked: {txt}");
+        assert!(txt.contains("Quarterly Report"), "prefix lost: {txt}");
+        assert!(txt.contains("Project Alpha"), "suffix lost: {txt}");
     }
 }

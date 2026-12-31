@@ -108,7 +108,7 @@ impl PdfBuilder {
         let mut offsets: BTreeMap<u32, u64> = BTreeMap::new();
         for (num, obj) in &self.objects {
             let body = match security {
-                Some(sec) => encrypt_object(obj, sec, *num)?,
+                Some(sec) => encrypt_object(obj, sec, *num, 0)?,
                 None => obj.clone(),
             };
             offsets.insert(*num, out.len() as u64);
@@ -161,19 +161,24 @@ impl PdfBuilder {
     }
 }
 
-/// Copy every string and stream in `obj` through the cipher for its object number.
-fn encrypt_object(obj: &Object, sec: &SecurityHandler, num: u32) -> Result<Object> {
+/// Copy every string and stream in `obj` through the cipher for its `(num, gen)`.
+pub(crate) fn encrypt_object(
+    obj: &Object,
+    sec: &SecurityHandler,
+    num: u32,
+    gen: u16,
+) -> Result<Object> {
     Ok(match obj {
-        Object::Str(bytes) => Object::Str(sec.encrypt(num, 0, bytes)?),
+        Object::Str(bytes) => Object::Str(sec.encrypt_string(num, gen, bytes)?),
         Object::Array(items) => Object::Array(
             items
                 .iter()
-                .map(|i| encrypt_object(i, sec, num))
+                .map(|i| encrypt_object(i, sec, num, gen))
                 .collect::<Result<Vec<_>>>()?,
         ),
         Object::Dict(d) => Object::Dict(
             d.iter()
-                .map(|(k, v)| Ok((k.clone(), encrypt_object(v, sec, num)?)))
+                .map(|(k, v)| Ok((k.clone(), encrypt_object(v, sec, num, gen)?)))
                 .collect::<Result<Dict>>()?,
         ),
         Object::Stream(s) => {
@@ -187,12 +192,12 @@ fn encrypt_object(obj: &Object, sec: &SecurityHandler, num: u32) -> Result<Objec
             let mut dict = s
                 .dict
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), encrypt_object(v, sec, num)?)))
+                .map(|(k, v)| Ok((k.clone(), encrypt_object(v, sec, num, gen)?)))
                 .collect::<Result<Dict>>()?;
             let raw = if is_metadata && !sec.encrypt_metadata {
                 s.raw.clone()
             } else {
-                sec.encrypt(num, 0, &s.raw)?
+                sec.encrypt_stream(num, gen, &s.raw)?
             };
             dict.insert("Length".into(), Object::Int(raw.len() as i64));
             Object::Stream(Stream::new(dict, raw))
@@ -201,52 +206,171 @@ fn encrypt_object(obj: &Object, sec: &SecurityHandler, num: u32) -> Result<Objec
     })
 }
 
+enum ImportFrame {
+    Array {
+        rest: std::vec::IntoIter<Object>,
+        out: Vec<Object>,
+    },
+    Dict {
+        key: String,
+        rest: std::collections::btree_map::IntoIter<String, Object>,
+        out: Dict,
+    },
+    Stream {
+        key: String,
+        rest: std::collections::btree_map::IntoIter<String, Object>,
+        out: Dict,
+        raw: Vec<u8>,
+        inline: bool,
+    },
+}
+
+/// Iteratively clone/remap an object tree without recursing on container depth
+/// or indirect-reference chains. Newly encountered indirect references are
+/// registered immediately with placeholder slots and queued in `pending`.
+fn import_value_iterative(
+    root: Object,
+    dst: &mut PdfBuilder,
+    src: &crate::parser::Document,
+    map: &mut std::collections::HashMap<Ref, Ref>,
+    pending: &mut Vec<(Ref, Object)>,
+) -> Result<Object> {
+    let mut stack: Vec<ImportFrame> = Vec::new();
+    let mut next = root;
+    'descend: loop {
+        let mut val = match next {
+            Object::Ref(r) => {
+                if let Some(mapped) = map.get(&r) {
+                    Object::Ref(*mapped)
+                } else {
+                    let num = dst.next_number();
+                    let placeholder = Ref::new(num, 0);
+                    map.insert(r, placeholder);
+                    // Reserve the slot so cycles resolve to `placeholder`.
+                    dst.insert(placeholder, Object::Null);
+                    let target = src.get_ref(r)?;
+                    pending.push((placeholder, target));
+                    Object::Ref(placeholder)
+                }
+            }
+            Object::Array(items) => {
+                let mut rest = items.into_iter();
+                if let Some(first) = rest.next() {
+                    stack.push(ImportFrame::Array {
+                        rest,
+                        out: Vec::new(),
+                    });
+                    next = first;
+                    continue 'descend;
+                }
+                Object::Array(Vec::new())
+            }
+            Object::Dict(d) => {
+                let mut rest = d.into_iter();
+                if let Some((key, value)) = rest.next() {
+                    stack.push(ImportFrame::Dict {
+                        key,
+                        rest,
+                        out: Dict::new(),
+                    });
+                    next = value;
+                    continue 'descend;
+                }
+                Object::Dict(Dict::new())
+            }
+            Object::Stream(s) => {
+                let mut rest = s.dict.into_iter();
+                if let Some((key, value)) = rest.next() {
+                    stack.push(ImportFrame::Stream {
+                        key,
+                        rest,
+                        out: Dict::new(),
+                        raw: s.raw,
+                        inline: s.inline,
+                    });
+                    next = value;
+                    continue 'descend;
+                }
+                Object::Stream(Stream {
+                    dict: Dict::new(),
+                    raw: s.raw,
+                    inline: s.inline,
+                })
+            }
+            other => other,
+        };
+
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                return Ok(val);
+            };
+            match frame {
+                ImportFrame::Array { rest, out } => {
+                    out.push(val);
+                    if let Some(item) = rest.next() {
+                        next = item;
+                        continue 'descend;
+                    }
+                    let Some(ImportFrame::Array { out, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    val = Object::Array(out);
+                }
+                ImportFrame::Dict { key, rest, out } => {
+                    let prev_key = std::mem::take(key);
+                    out.insert(prev_key, val);
+                    if let Some((next_key, next_val)) = rest.next() {
+                        *key = next_key;
+                        next = next_val;
+                        continue 'descend;
+                    }
+                    let Some(ImportFrame::Dict { out, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    val = Object::Dict(out);
+                }
+                ImportFrame::Stream { key, rest, out, .. } => {
+                    let prev_key = std::mem::take(key);
+                    out.insert(prev_key, val);
+                    if let Some((next_key, next_val)) = rest.next() {
+                        *key = next_key;
+                        next = next_val;
+                        continue 'descend;
+                    }
+                    let Some(ImportFrame::Stream {
+                        out, raw, inline, ..
+                    }) = stack.pop()
+                    else {
+                        unreachable!()
+                    };
+                    val = Object::Stream(Stream {
+                        dict: out,
+                        raw,
+                        inline,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Deep-copy an object from `src` into `dst`, remapping indirect references.
 ///
-/// Cycles are handled by registering the destination reference before the
-/// object body is imported. `skip` lists ob jects that must not be followed.
+/// Cycles and arbitrarily deep reference chains or nested containers are
+/// handled iteratively using an explicit worklist so stack depth stays O(1).
 pub fn import_object(
     dst: &mut PdfBuilder,
     src: &crate::parser::Document,
     obj: &Object,
     map: &mut std::collections::HashMap<Ref, Ref>,
 ) -> Result<Object> {
-    Ok(match obj {
-        Object::Ref(r) => {
-            if let Some(mapped) = map.get(r) {
-                return Ok(Object::Ref(*mapped));
-            }
-            let num = dst.next_number();
-            let placeholder = Ref::new(num, 0);
-            map.insert(*r, placeholder);
-            // Reserve the slot so a cycle resolves to `placeholder`.
-            dst.insert(placeholder, Object::Null);
-            let target = src.get_ref(*r)?;
-            let imported = import_object(dst, src, &target, map)?;
-            dst.set(placeholder, imported);
-            Object::Ref(placeholder)
-        }
-        Object::Array(items) => Object::Array(
-            items
-                .iter()
-                .map(|i| import_object(dst, src, i, map))
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        Object::Dict(d) => Object::Dict(
-            d.iter()
-                .map(|(k, v)| Ok((k.clone(), import_object(dst, src, v, map)?)))
-                .collect::<Result<Dict>>()?,
-        ),
-        Object::Stream(s) => {
-            let dict = s
-                .dict
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), import_object(dst, src, v, map)?)))
-                .collect::<Result<Dict>>()?;
-            Object::Stream(Stream::new(dict, s.raw.clone()))
-        }
-        other => other.clone(),
-    })
+    let mut pending = Vec::new();
+    let root = import_value_iterative(obj.clone(), dst, src, map, &mut pending)?;
+    while let Some((placeholder, target)) = pending.pop() {
+        let imported = import_value_iterative(target, dst, src, map, &mut pending)?;
+        dst.set(placeholder, imported);
+    }
+    Ok(root)
 }
 
 /// Collect the set of object numbers reachable from `root`.
@@ -323,5 +447,55 @@ mod tests {
         assert!(crate::parser::Document::from_bytes(bytes.clone()).is_err());
         let doc = crate::parser::Document::from_bytes_with_password(bytes, b"open-sesame").unwrap();
         assert!(doc.catalog_ref().is_some());
+    }
+
+    #[test]
+    fn imports_deep_reference_chain_without_stack_overflow() {
+        const CHAIN_LEN: u32 = 2_000;
+        let mut src_builder = PdfBuilder::new();
+        for i in 1..=CHAIN_LEN {
+            let mut d = Dict::new();
+            if i < CHAIN_LEN {
+                d.insert("Next".into(), Object::Ref(Ref::new(i + 1, 0)));
+            } else {
+                d.insert("Leaf".into(), Object::Bool(true));
+            }
+            src_builder.insert(Ref::new(i, 0), Object::Dict(d));
+        }
+        src_builder.root = Some(Ref::new(1, 0));
+        let src = crate::parser::Document::from_bytes(src_builder.finish().unwrap()).unwrap();
+
+        let mut dst = PdfBuilder::new();
+        let mut map = std::collections::HashMap::new();
+        let imported = import_object(&mut dst, &src, &Object::Ref(Ref::new(1, 0)), &mut map).unwrap();
+        assert!(matches!(imported, Object::Ref(_)));
+        assert_eq!(map.len(), CHAIN_LEN as usize);
+        assert_eq!(dst.objects.len(), CHAIN_LEN as usize);
+        let tail_ref = map[&Ref::new(CHAIN_LEN, 0)];
+        assert_eq!(
+            dst.get(tail_ref).unwrap().get("Leaf").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn imports_deeply_nested_arrays_without_stack_overflow() {
+        let mut nested = Object::Int(7);
+        for _ in 0..1_000 {
+            nested = Object::Array(vec![nested]);
+        }
+        let src = crate::parser::Document::from_bytes(minimal_pdf()).unwrap();
+        let mut dst = PdfBuilder::new();
+        let mut map = std::collections::HashMap::new();
+        let imported = import_object(&mut dst, &src, &nested, &mut map).unwrap();
+        let mut cur = &imported;
+        let mut depth = 0;
+        while let Object::Array(items) = cur {
+            assert_eq!(items.len(), 1);
+            cur = &items[0];
+            depth += 1;
+        }
+        assert_eq!(depth, 1_000);
+        assert_eq!(cur, &Object::Int(7));
     }
 }

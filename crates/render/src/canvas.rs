@@ -1,6 +1,8 @@
 //! A drawing surface backed by `tiny-skia`, plus the device-space transform
 //! conventions the interpreter relies on.
 
+use std::sync::Arc;
+
 use tiny_skia::{
     FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pattern, Pixmap,
     SpreadMode, Stroke, StrokeDash, Transform,
@@ -73,7 +75,11 @@ impl Default for StrokeStyle {
 impl StrokeStyle {
     fn to_ts(&self) -> Stroke {
         Stroke {
-            width: self.width.max(0.01),
+            width: if self.width == 0.0 {
+                0.0
+            } else {
+                self.width.max(0.01)
+            },
             miter_limit: self.miter.max(1.0),
             line_cap: self.cap,
             line_join: self.join,
@@ -88,7 +94,7 @@ impl StrokeStyle {
 /// A raster target with an optional clip mask.
 pub struct Canvas {
     pub pixmap: Pixmap,
-    clip: Option<Mask>,
+    clip: Option<Arc<Mask>>,
 }
 
 impl Canvas {
@@ -128,12 +134,16 @@ impl Canvas {
             &paint,
             fill_rule(even_odd),
             Transform::identity(),
-            self.clip.as_ref(),
+            self.clip.as_deref(),
         );
     }
 
     pub fn stroke(&mut self, path: &Path, color: Color, style: &StrokeStyle) {
-        if path.segs.is_empty() || color.a <= 0.0 || style.width <= 0.0 {
+        if path.segs.is_empty()
+            || color.a <= 0.0
+            || !style.width.is_finite()
+            || style.width < 0.0
+        {
             return;
         }
         let Some(p) = build_path(path) else { return };
@@ -145,7 +155,7 @@ impl Canvas {
             &paint,
             &style.to_ts(),
             Transform::identity(),
-            self.clip.as_ref(),
+            self.clip.as_deref(),
         );
     }
 
@@ -156,32 +166,38 @@ impl Canvas {
 
     /// Intersect the current clip with `path`.
     pub fn intersect_clip(&mut self, path: &Path, even_odd: bool) {
-        let Some(p) = build_path(path) else { return };
         let (w, h) = (self.width(), self.height());
-        match self.clip.as_mut() {
-            Some(mask) => {
-                // Build the new region, then AND it into the existing mask.
-                let mut region = Mask::new(w, h).unwrap();
-                region.fill_path(&p, fill_rule(even_odd), true, Transform::identity());
-                let data = region.data_mut();
-                let base = mask.data_mut();
-                for (a, b) in base.iter_mut().zip(data.iter()) {
-                    *a = ((*a as u16 * *b as u16) / 255) as u8;
+        let Some(p) = build_path(path) else {
+            // Intersecting with an empty path produces an empty clip region.
+            if let Some(arc) = self.clip.as_mut() {
+                if let Some(mask) = Arc::get_mut(arc) {
+                    mask.data_mut().fill(0);
+                    return;
                 }
             }
-            None => {
-                let mut mask = Mask::new(w, h).unwrap();
-                mask.fill_path(&p, fill_rule(even_odd), true, Transform::identity());
-                self.clip = Some(mask);
+            self.clip = Mask::new(w, h).map(Arc::new);
+            return;
+        };
+        let Some(mut region) = Mask::new(w, h) else {
+            return;
+        };
+        region.fill_path(&p, fill_rule(even_odd), true, Transform::identity());
+        if let Some(existing) = self.clip.as_ref() {
+            // Combine into the fresh mask so shared snapshots stay immutable.
+            let dst = region.data_mut();
+            let base = existing.data();
+            for (a, b) in dst.iter_mut().zip(base.iter()) {
+                *a = ((*a as u16 * *b as u16) / 255) as u8;
             }
         }
+        self.clip = Some(Arc::new(region));
     }
 
-    pub fn clip_snapshot(&self) -> Option<Mask> {
+    pub fn clip_snapshot(&self) -> Option<Arc<Mask>> {
         self.clip.clone()
     }
 
-    pub fn set_clip(&mut self, clip: Option<Mask>) {
+    pub fn set_clip(&mut self, clip: Option<Arc<Mask>>) {
         self.clip = clip;
     }
 
@@ -249,7 +265,7 @@ impl Canvas {
             &paint,
             FillRule::Winding,
             Transform::identity(),
-            self.clip.as_ref(),
+            self.clip.as_deref(),
         );
     }
 

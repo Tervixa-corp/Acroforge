@@ -242,9 +242,18 @@ impl ColorSpace {
                 _ => Color::rgb(g(0), g(1), g(2)),
             },
             ColorSpace::Indexed { base, lookup, hival } => {
-                let idx = (g(0) * (*hival as f32)).round() as usize;
+                let raw_idx = comps.first().copied().unwrap_or(0.0);
+                let idx = if raw_idx.is_finite() {
+                    raw_idx.round().clamp(0.0, *hival as f32) as usize
+                } else {
+                    0
+                };
                 let n = base.components();
-                let start = (idx * n).min(lookup.len().saturating_sub(1));
+                if n == 0 || lookup.is_empty() {
+                    return Color::BLACK;
+                }
+                let max_idx = (lookup.len() / n).saturating_sub(1);
+                let start = idx.min(max_idx) * n;
                 let mut parts = [0f32; 4];
                 for (i, slot) in parts.iter_mut().enumerate().take(n) {
                     *slot = lookup.get(start + i).copied().unwrap_or(0) as f32 / 255.0;

@@ -188,21 +188,59 @@ fn lookup_named(doc: &Document, name: &str) -> Option<Object> {
 
     let names = catalog.get("Names").map(|o| doc.resolve(o))?;
     let names = names.as_dict()?;
-    let dests = names.get("Dests").map(|o| doc.resolve(o))?;
-    let dests = dests.as_dict()?;
-    let pairs = dests.get("Names").map(|o| doc.resolve(o))?;
-    let pairs = pairs.as_array()?;
-    for chunk in pairs.chunks(2) {
-        if chunk.len() < 2 {
-            break;
+    let dests = names.get("Dests")?;
+    let mut seen = HashSet::new();
+    let mut budget = 4096usize;
+    search_name_tree(doc, dests, name, &mut seen, 0, &mut budget)
+}
+
+fn search_name_tree(
+    doc: &Document,
+    node: &Object,
+    name: &str,
+    seen: &mut HashSet<u32>,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Object> {
+    if depth >= MAX_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if let Object::Ref(r) = node {
+        if !seen.insert(r.num) {
+            return None;
         }
-        let key = chunk[0].as_str_bytes().map(acroforge_cos::decode_text_string);
-        if key.as_deref() == Some(name) {
-            let value = doc.resolve(&chunk[1]);
-            return Some(match value.as_dict().and_then(|d| d.get("D")) {
-                Some(inner) => inner.clone(),
-                None => value,
-            });
+    }
+    let resolved = doc.resolve(node);
+    let dict = resolved.as_dict()?;
+    if let Some(pairs) = dict
+        .get("Names")
+        .map(|o| doc.resolve(o))
+        .and_then(|o| o.as_array().map(|a| a.to_vec()))
+    {
+        for chunk in pairs.chunks(2) {
+            if chunk.len() < 2 {
+                break;
+            }
+            let key = chunk[0].as_str_bytes().map(acroforge_cos::decode_text_string);
+            if key.as_deref() == Some(name) {
+                let value = doc.resolve(&chunk[1]);
+                return Some(match value.as_dict().and_then(|d| d.get("D")) {
+                    Some(inner) => inner.clone(),
+                    None => value,
+                });
+            }
+        }
+    }
+    if let Some(kids) = dict
+        .get("Kids")
+        .map(|o| doc.resolve(o))
+        .and_then(|o| o.as_array().map(|a| a.to_vec()))
+    {
+        for kid in &kids {
+            if let Some(hit) = search_name_tree(doc, kid, name, seen, depth + 1, budget) {
+                return Some(hit);
+            }
         }
     }
     None
@@ -219,11 +257,7 @@ pub fn write(doc: &Document, items: &[Bookmark], page_refs: &[Ref]) -> Result<Ve
         .cloned()
         .unwrap_or_default();
 
-    let mut writer = IncrementalWriter::new(
-        doc.raw_bytes(),
-        doc.trailer(),
-        next_object_number(doc),
-    );
+    let mut writer = crate::metadata::incremental_writer(doc);
 
     if items.is_empty() {
         catalog.remove("Outlines");
@@ -251,16 +285,110 @@ pub fn write(doc: &Document, items: &[Bookmark], page_refs: &[Ref]) -> Result<Ve
     writer.finish()
 }
 
-/// Append one bookmark at the top level.
+/// Append one bookmark at the top level while preserving all existing outline
+/// dictionaries (actions, URI targets, zoom/position destinations, styles).
 pub fn add(
     doc: &Document,
     page_refs: &[Ref],
     title: &str,
     page: Option<usize>,
 ) -> Result<Vec<u8>> {
-    let mut items = read(doc, page_refs);
-    items.push(Bookmark::new(title, page));
-    write(doc, &items, page_refs)
+    let catalog_ref = doc
+        .catalog_ref()
+        .ok_or_else(|| Error::Unsupported("document has no catalog".into()))?;
+    let mut catalog = doc
+        .get_ref(catalog_ref)?
+        .as_dict()
+        .cloned()
+        .unwrap_or_default();
+
+    let existing_outline = match catalog.get("Outlines") {
+        Some(Object::Ref(r)) => doc
+            .get_ref(*r)
+            .ok()
+            .and_then(|o| o.as_dict().cloned())
+            .map(|d| (Some(*r), d)),
+        Some(Object::Dict(d)) => Some((None, d.clone())),
+        _ => None,
+    };
+
+    let Some((maybe_root_ref, mut outlines_dict)) = existing_outline else {
+        return write(doc, &[Bookmark::new(title, page)], page_refs);
+    };
+
+    let mut writer = crate::metadata::incremental_writer(doc);
+    let root_ref = match maybe_root_ref {
+        Some(r) => r,
+        None => {
+            let r = writer.allocate(Object::Null);
+            catalog.insert("Outlines".into(), Object::Ref(r));
+            writer.put(catalog_ref.num, Object::Dict(catalog));
+            r
+        }
+    };
+
+    // Locate the current last top-level outline item safely.
+    let mut last_ref = match outlines_dict.get("Last") {
+        Some(Object::Ref(r)) => Some(*r),
+        _ => None,
+    };
+    if last_ref.is_none() {
+        let mut seen = HashSet::new();
+        let mut cur = match outlines_dict.get("First") {
+            Some(Object::Ref(r)) => Some(*r),
+            _ => None,
+        };
+        while let Some(r) = cur {
+            if !seen.insert(r.num) {
+                break;
+            }
+            last_ref = Some(r);
+            cur = doc
+                .get_ref(r)
+                .ok()
+                .and_then(|o| o.as_dict().and_then(|d| match d.get("Next") {
+                    Some(Object::Ref(n)) => Some(*n),
+                    _ => None,
+                }));
+        }
+    }
+
+    let mut new_item = Dict::new();
+    new_item.insert("Title".into(), Object::Str(encode_text_string(title)));
+    new_item.insert("Parent".into(), Object::Ref(root_ref));
+    if let Some(prev) = last_ref {
+        new_item.insert("Prev".into(), Object::Ref(prev));
+    }
+    if let Some(page_idx) = page {
+        if let Some(pr) = page_refs.get(page_idx) {
+            new_item.insert(
+                "Dest".into(),
+                Object::Array(vec![Object::Ref(*pr), Object::name("Fit")]),
+            );
+        }
+    }
+    let new_ref = writer.allocate(Object::Dict(new_item));
+
+    if let Some(prev) = last_ref {
+        if let Ok(prev_obj) = doc.get_ref(prev) {
+            if let Some(mut prev_dict) = prev_obj.as_dict().cloned() {
+                prev_dict.insert("Next".into(), Object::Ref(new_ref));
+                writer.put(prev.num, Object::Dict(prev_dict));
+            }
+        }
+    } else {
+        outlines_dict.insert("First".into(), Object::Ref(new_ref));
+    }
+    outlines_dict.insert("Last".into(), Object::Ref(new_ref));
+    let new_count = outlines_dict
+        .get("Count")
+        .and_then(|o| o.as_i64())
+        .filter(|&c| c >= 0)
+        .map(|c| c.saturating_add(1))
+        .unwrap_or(1);
+    outlines_dict.insert("Count".into(), Object::Int(new_count));
+    writer.put(root_ref.num, Object::Dict(outlines_dict));
+    writer.finish()
 }
 
 /// Serialise one sibling list and everything below it.
@@ -399,5 +527,174 @@ mod tests {
         assert_eq!(flat.len(), 2);
         assert_eq!(flat[1].0, 1);
         assert_eq!(Bookmark::count(&tree), 2);
+    }
+
+    #[test]
+    fn add_preserves_existing_uri_action_and_xyz_dest() {
+        use acroforge_cos::PdfBuilder;
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(595),
+                    Object::Int(842),
+                ]),
+            ),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let outlines_ref = b.add(Object::Null);
+        let uri_item = b.add(Object::dict([
+            ("Title", Object::Str(b"Website".to_vec())),
+            ("Parent", Object::Ref(outlines_ref)),
+            (
+                "A",
+                Object::dict([
+                    ("S", Object::name("URI")),
+                    ("URI", Object::Str(b"https://tervixa.in".to_vec())),
+                ]),
+            ),
+        ]));
+        let xyz_item = b.add(Object::dict([
+            ("Title", Object::Str(b"Zoomed".to_vec())),
+            ("Parent", Object::Ref(outlines_ref)),
+            ("Prev", Object::Ref(uri_item)),
+            (
+                "Dest",
+                Object::Array(vec![
+                    Object::Ref(page),
+                    Object::name("XYZ"),
+                    Object::Int(10),
+                    Object::Int(200),
+                    Object::Real(1.5),
+                ]),
+            ),
+        ]));
+        if let Some(Object::Dict(mut d)) = b.get(uri_item) {
+            d.insert("Next".into(), Object::Ref(xyz_item));
+            b.set(uri_item, Object::Dict(d));
+        }
+        b.set(
+            outlines_ref,
+            Object::dict([
+                ("Type", Object::name("Outlines")),
+                ("First", Object::Ref(uri_item)),
+                ("Last", Object::Ref(xyz_item)),
+                ("Count", Object::Int(2)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+            ("Outlines", Object::Ref(outlines_ref)),
+        ]));
+        b.root = Some(root);
+
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let refs = vec![page];
+        let updated = add(&doc, &refs, "Appended", Some(0)).unwrap();
+        let doc2 = Document::from_bytes(updated).unwrap();
+
+        let items = read(&doc2, &refs);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].title, "Website");
+        assert_eq!(items[1].title, "Zoomed");
+        assert_eq!(items[2].title, "Appended");
+
+        let d_uri = doc2.get_ref(uri_item).unwrap();
+        assert_eq!(
+            d_uri
+                .as_dict()
+                .and_then(|d| d.get("A"))
+                .and_then(|o| o.as_dict())
+                .and_then(|a| a.get("S"))
+                .and_then(|o| o.as_name()),
+            Some("URI")
+        );
+        let d_xyz = doc2.get_ref(xyz_item).unwrap();
+        assert_eq!(
+            d_xyz
+                .as_dict()
+                .and_then(|d| d.get("Dest"))
+                .and_then(|o| o.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|o| o.as_name()),
+            Some("XYZ")
+        );
+    }
+
+    #[test]
+    fn lookup_named_traverses_name_tree_kids() {
+        use acroforge_cos::PdfBuilder;
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(595),
+                    Object::Int(842),
+                ]),
+            ),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let leaf = b.add(Object::dict([(
+            "Names",
+            Object::Array(vec![
+                Object::Str(b"sec1".to_vec()),
+                Object::Array(vec![Object::Ref(page), Object::name("Fit")]),
+            ]),
+        )]));
+        let dest_tree = b.add(Object::dict([("Kids", Object::Array(vec![Object::Ref(leaf)]))]));
+        let outlines_ref = b.add(Object::Null);
+        let bm = b.add(Object::dict([
+            ("Title", Object::Str(b"Sec 1".to_vec())),
+            ("Parent", Object::Ref(outlines_ref)),
+            ("Dest", Object::Str(b"sec1".to_vec())),
+        ]));
+        b.set(
+            outlines_ref,
+            Object::dict([
+                ("Type", Object::name("Outlines")),
+                ("First", Object::Ref(bm)),
+                ("Last", Object::Ref(bm)),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+            ("Names", Object::dict([("Dests", Object::Ref(dest_tree))])),
+            ("Outlines", Object::Ref(outlines_ref)),
+        ]));
+        b.root = Some(root);
+
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let list = read(&doc, &[page]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].page, Some(0));
     }
 }

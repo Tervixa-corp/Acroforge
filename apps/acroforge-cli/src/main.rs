@@ -14,7 +14,7 @@ use acroforge_doc::{
     metadata, ocr_image_to_pdf, optimize_pdf, preflight_check, prepare_print_pdf, protect,
     remove_protection, replace_text_in_pdf, search, search_and_redact, set_page_labels,
     sign_document_ed25519, verify_signatures, AnnotStyle, ExportFormat, LabelStyle, Mark, PageSize,
-    Session,
+    Session, SignatureStatus,
 };
 use acroforge_ops::{
     add_bates_numbering, add_header_footer, add_printer_marks, add_watermark, crop_page,
@@ -26,7 +26,7 @@ use anyhow::{anyhow, Context, Result};
 fn print_help() {
     println!(
         "AcroForge CLI v{} — Tervixa Forge (Tervixa.corp)\n\
-         https://tervixa.in  ·  https://forge.tervixa.in\n\n\
+         https://tervixa.in  ·  https://forge.tervixa.in  ·  https://github.com/Tervixa-corp/Acroforge\n\n\
          COMMANDS:\n\
          \x20 info                                      Show AcroForge specs & capabilities\n\
          \x20 inspect <in.pdf> [--json]                 Inspect metadata, pages, fonts, images, security\n\
@@ -82,15 +82,15 @@ fn print_help() {
     );
 }
 
+fn parse_page_1based(s: &str) -> Result<usize> {
+    s.trim()
+        .parse::<usize>()
+        .context("invalid page number")
+        .and_then(|n| n.checked_sub(1).ok_or_else(|| anyhow!("pages are 1-based")))
+}
+
 fn parse_pages_1based(csv: &str) -> Result<Vec<usize>> {
-    csv.split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<usize>()
-                .context("invalid page number")
-                .and_then(|n| n.checked_sub(1).ok_or_else(|| anyhow!("pages are 1-based")))
-        })
-        .collect()
+    csv.split(',').map(parse_page_1based).collect()
 }
 
 fn read_doc(path: &str) -> Result<Document> {
@@ -123,6 +123,7 @@ fn main() -> Result<()> {
             println!("AcroForge v{} (Pure Rust + Slint Native)", env!("CARGO_PKG_VERSION"));
             println!("Company: Tervixa.corp | Subbrand: Tervixa Forge");
             println!("Web: https://tervixa.in | https://forge.tervixa.in");
+            println!("Repo: https://github.com/Tervixa-corp/Acroforge");
             println!("Engine: acroforge-cos, acroforge-render, acroforge-ops, acroforge-doc");
             println!("Capabilities: PDF 1.0-1.7, RC4/AES-128/AES-256, Annotations, AcroForms,");
             println!("  Watermarks, Headers/Footers, Bates, Printer Marks, Redaction, SHA-256 Signing,");
@@ -167,11 +168,26 @@ fn main() -> Result<()> {
                     "Fonts: {} | Images: {} | Layers: {} | Attachments: {} | Fields: {} | Annots: {} | Sigs: {}",
                     fonts.len(), images.len(), layers.len(), atts.len(), fields.len(), annots.len(), sigs.len()
                 );
+                for s in &sigs {
+                    let status = match s.status {
+                        SignatureStatus::Trusted => "VALID/TRUSTED",
+                        SignatureStatus::IntegrityOnlyUntrusted => "VALID/UNTRUSTED",
+                        SignatureStatus::UnkeyedIntegritySeal => "INTEGRITY-SEAL",
+                        SignatureStatus::Unsigned => "UNSIGNED",
+                        SignatureStatus::Invalid => "INVALID",
+                    };
+                    let scope = if s.covers_full_file {
+                        "full file"
+                    } else {
+                        "partial ByteRange"
+                    };
+                    println!("  Sig [{}] {} ({})", status, s.signer, scope);
+                }
             }
         }
         "render" => {
             let s = Session::open(arg(&args, 1, "in.pdf")?)?;
-            let page = arg(&args, 2, "page1")?.parse::<usize>()?.saturating_sub(1);
+            let page = parse_page_1based(arg(&args, 2, "page1")?)?;
             let scale = arg(&args, 3, "scale")?.parse::<f64>()?;
             let out = arg(&args, 4, "out.png")?;
             export::page_image(&s, page, scale, ExportFormat::Png, out)?;
@@ -221,7 +237,16 @@ fn main() -> Result<()> {
         "create-blank" => {
             let out = arg(&args, 1, "out.pdf")?;
             let size = PageSize::from_name(args.get(2).map(String::as_str).unwrap_or("a4"));
-            let pages = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let pages = match args.get(3) {
+                Some(s) => {
+                    let n = s.trim().parse::<usize>().context("invalid page count")?;
+                    if n == 0 {
+                        return Err(anyhow!("page count must be at least 1"));
+                    }
+                    n
+                }
+                None => 1,
+            };
             let title = args.get(4).map(String::as_str).unwrap_or("AcroForge Document");
             write_out(out, &blank_pdf(size, false, pages, title))?;
         }
@@ -280,7 +305,7 @@ fn main() -> Result<()> {
         }
         "duplicate" => {
             let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
-            let pg = arg(&args, 2, "page1")?.parse::<usize>()?.saturating_sub(1);
+            let pg = parse_page_1based(arg(&args, 2, "page1")?)?;
             write_out(arg(&args, 3, "out.pdf")?, &duplicate_page(&doc, pg)?)?;
         }
         "reverse" => {
@@ -289,13 +314,13 @@ fn main() -> Result<()> {
         }
         "crop" => {
             let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
-            let pg = arg(&args, 2, "page1")?.parse::<usize>()?.saturating_sub(1);
+            let pg = parse_page_1based(arg(&args, 2, "page1")?)?;
             let coords: Vec<f64> = arg(&args, 3, "x0,y0,x1,y1")?
                 .split(',')
-                .filter_map(|s| s.trim().parse().ok())
-                .collect();
-            if coords.len() != 4 {
-                return Err(anyhow!("crop rect requires 4 comma-separated floats"));
+                .map(|s| s.trim().parse::<f64>().context("invalid crop coordinate"))
+                .collect::<Result<Vec<_>>>()?;
+            if coords.len() != 4 || coords.iter().any(|c| !c.is_finite()) {
+                return Err(anyhow!("crop rect requires 4 finite comma-separated floats"));
             }
             write_out(arg(&args, 4, "out.pdf")?, &crop_page(&doc, pg, [coords[0], coords[1], coords[2], coords[3]])?)?;
         }
@@ -341,13 +366,16 @@ fn main() -> Result<()> {
         "redact-search" => {
             let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
             let (out, n) = search_and_redact(&doc, arg(&args, 2, "term")?, false, true, "AcroForge CLI")?;
+            if n == 0 {
+                return Err(anyhow!("redaction removed 0 matches"));
+            }
             write_out(arg(&args, 3, "out.pdf")?, &out)?;
             println!("Redacted {n} match(es) permanently.");
         }
         "annotate" => {
             let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
             let kind = arg(&args, 2, "kind")?;
-            let pg = arg(&args, 3, "page1")?.parse::<usize>()?.saturating_sub(1);
+            let pg = parse_page_1based(arg(&args, 3, "page1")?)?;
             let txt = arg(&args, 4, "text")?;
             let bytes = match kind {
                 "note" => acroforge_doc::annotate::add_note(&doc, pg, (72.0, 120.0), txt, "AcroForge CLI")?,
@@ -377,7 +405,7 @@ fn main() -> Result<()> {
         "bookmark-add" => {
             let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
             let refs: Vec<_> = acroforge_ops::collect_pages(&doc)?.into_iter().filter_map(|p| p.r).collect();
-            let pg = arg(&args, 3, "page1")?.parse::<usize>()?.saturating_sub(1);
+            let pg = parse_page_1based(arg(&args, 3, "page1")?)?;
             write_out(arg(&args, 4, "out.pdf")?, &bookmarks::add(&doc, &refs, arg(&args, 2, "title")?, Some(pg))?)?;
         }
         "attach" => {
@@ -468,8 +496,37 @@ fn main() -> Result<()> {
             if sigs.is_empty() {
                 println!("No digital signatures present.");
             } else {
+                let mut failed = false;
                 for s in sigs {
-                    println!("[{}] {} — {} ({})", if s.valid { "VALID" } else { "INVALID" }, s.signer, s.reason, s.message);
+                    let tag = match s.status {
+                        SignatureStatus::Trusted => "VALID/TRUSTED",
+                        SignatureStatus::IntegrityOnlyUntrusted => "VALID/UNTRUSTED",
+                        SignatureStatus::UnkeyedIntegritySeal => "INTEGRITY-SEAL",
+                        SignatureStatus::Unsigned => {
+                            failed = true;
+                            "UNSIGNED"
+                        }
+                        SignatureStatus::Invalid => {
+                            failed = true;
+                            "INVALID"
+                        }
+                    };
+                    let scope = if s.covers_full_file {
+                        "full file"
+                    } else {
+                        "partial ByteRange — modified after signing"
+                    };
+                    let fp = s
+                        .key_fingerprint
+                        .as_deref()
+                        .map(|f| format!("; sha256={f}"))
+                        .unwrap_or_default();
+                    println!("[{tag}] {} — {} ({scope}{fp}; {})", s.signer, s.reason, s.message);
+                }
+                if failed {
+                    return Err(anyhow!(
+                        "one or more digital signatures are invalid or unsigned"
+                    ));
                 }
             }
         }

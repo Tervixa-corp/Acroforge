@@ -37,17 +37,21 @@ pub use advanced::{
     measure_area, measure_distance, measure_perimeter, optimize_pdf, output_preview_grayscale,
     preflight_check, reset_form, search_and_redact, sign_document, verify_signatures,
     AttachmentInfo, AuditFinding, CompareReport, FontInfo, ImageAssetInfo, LayerInfo, MeasureUnit,
-    OptimizeReport, PageDiffSummary, Severity, SignatureInfo,
+    OptimizeReport, PageDiffSummary, Severity, SignatureInfo, SignatureStatus,
 };
 pub use pro_features::{
     compare_report_html, create_combo_box, create_signature_field, delete_attachment,
     import_comments_xfdf, inspect_raw, ocr_image_to_pdf, parse_page_range, prepare_print_pdf,
     replace_in_content_stream, replace_text_in_pdf, set_page_labels, sign_document_ed25519,
-    strip_texts_from_page_stream, verify_signatures_full, LabelStyle, PdfInspection,
+    strip_texts_from_page_stream, verify_signatures_full, verify_signatures_with_trusted_keys,
+    LabelStyle, PdfInspection,
 };
 pub use annotate::{AnnotInfo, AnnotStyle, Mark};
 pub use bookmarks::Bookmark;
-pub use create::{blank_pdf, create_from_image_bytes, create_from_images, create_from_text, overlay_image, PageSize};
+pub use create::{
+    blank_pdf, create_from_image_bytes, create_from_images, create_from_text, overlay_image,
+    try_blank_pdf, PageSize,
+};
 pub use export::{export_all, export_page, ExportFormat};
 pub use export_extra::{
     document_csv, document_docx, document_markdown, document_rtf, document_xml, export_page_svg,

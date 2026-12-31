@@ -28,6 +28,73 @@ impl SimpleEncoding {
     }
 }
 
+/// Adobe Standard Encoding (ISO 32000-1 Annex D.2) byte → Unicode.
+const STANDARD_ENCODING: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0x20;
+    while i <= 0x7E {
+        t[i] = i as u16;
+        i += 1;
+    }
+    t[0x27] = 0x2019; // quoteright
+    t[0x60] = 0x2018; // quoteleft
+    t[0xA1] = 0x00A1; // exclamdown
+    t[0xA2] = 0x00A2; // cent
+    t[0xA3] = 0x00A3; // sterling
+    t[0xA4] = 0x2044; // fraction
+    t[0xA5] = 0x00A5; // yen
+    t[0xA6] = 0x0192; // florin
+    t[0xA7] = 0x00A7; // section
+    t[0xA8] = 0x00A4; // currency
+    t[0xA9] = 0x0027; // quotesingle
+    t[0xAA] = 0x201C; // quotedblleft
+    t[0xAB] = 0x00AB; // guillemotleft
+    t[0xAC] = 0x2039; // guilsinglleft
+    t[0xAD] = 0x203A; // guilsinglright
+    t[0xAE] = 0xFB01; // fi
+    t[0xAF] = 0xFB02; // fl
+    t[0xB1] = 0x2013; // endash
+    t[0xB2] = 0x2020; // dagger
+    t[0xB3] = 0x2021; // daggerdbl
+    t[0xB4] = 0x00B7; // periodcentered
+    t[0xB6] = 0x00B6; // paragraph
+    t[0xB7] = 0x2022; // bullet
+    t[0xB8] = 0x201A; // quotesinglbase
+    t[0xB9] = 0x201E; // quotedblbase
+    t[0xBA] = 0x201D; // quotedblright
+    t[0xBB] = 0x00BB; // guillemotright
+    t[0xBC] = 0x2026; // ellipsis
+    t[0xBD] = 0x2030; // perthousand
+    t[0xBF] = 0x00BF; // questiondown
+    t[0xC1] = 0x0060; // grave
+    t[0xC2] = 0x00B4; // acute
+    t[0xC3] = 0x02C6; // circumflex
+    t[0xC4] = 0x02DC; // tilde
+    t[0xC5] = 0x00AF; // macron
+    t[0xC6] = 0x02D8; // breve
+    t[0xC7] = 0x02D9; // dotaccent
+    t[0xC8] = 0x00A8; // dieresis
+    t[0xCA] = 0x02DA; // ring
+    t[0xCB] = 0x00B8; // cedilla
+    t[0xCD] = 0x02DD; // hungarumlaut
+    t[0xCE] = 0x02DB; // ogonek
+    t[0xCF] = 0x02C7; // caron
+    t[0xD0] = 0x2014; // emdash
+    t[0xE1] = 0x00C6; // AE
+    t[0xE3] = 0x00AA; // ordfeminine
+    t[0xE8] = 0x0141; // Lslash
+    t[0xE9] = 0x00D8; // Oslash
+    t[0xEA] = 0x0152; // OE
+    t[0xEB] = 0x00BA; // ordmasculine
+    t[0xF1] = 0x00E6; // ae
+    t[0xF5] = 0x0131; // dotlessi
+    t[0xF8] = 0x0142; // lslash
+    t[0xF9] = 0x00F8; // oslash
+    t[0xFA] = 0x0153; // oe
+    t[0xFB] = 0x00DF; // germandbls
+    t
+};
+
 /// WinAnsi (code page 1252) byte → Unicode.
 const WIN_ANSI: [u16; 256] = {
     let mut t = [0u16; 256];
@@ -88,7 +155,7 @@ pub fn glyph_name_to_unicode(name: &str) -> Option<u16> {
     // `uniXXXX` and `uXXXX[XX]` forms.
     if let Some(hex) = name.strip_prefix("uni") {
         if hex.len() >= 4 {
-            return u16::from_str_radix(&hex[..4], 16).ok();
+            return hex.get(..4).and_then(|h| u16::from_str_radix(h, 16).ok());
         }
     }
     if let Some(hex) = name.strip_prefix('u') {
@@ -189,7 +256,15 @@ pub fn glyph_name_to_unicode(name: &str) -> Option<u16> {
 /// Convert a byte in the given simple encoding to Unicode.
 pub fn decode_simple(code: u8, enc: SimpleEncoding) -> Option<u16> {
     match enc {
-        SimpleEncoding::WinAnsi | SimpleEncoding::Standard | SimpleEncoding::Builtin => {
+        SimpleEncoding::Standard => {
+            let u = STANDARD_ENCODING[code as usize];
+            if u != 0 {
+                Some(u)
+            } else {
+                None
+            }
+        }
+        SimpleEncoding::WinAnsi | SimpleEncoding::Builtin => {
             if code >= 0x20 {
                 Some(WIN_ANSI[code as usize])
             } else {
@@ -339,6 +414,8 @@ pub struct LoadedFont {
     /// Code → advance width, in 1/1000 text-space units.
     pub widths: HashMap<u16, f64>,
     pub default_width: f64,
+    /// Explicit `/DW` width for composite CID fonts, taking priority over font metrics.
+    pub cid_default_width: Option<f64>,
     /// Two-byte codes (composite fonts).
     pub two_byte: bool,
     pub encoding: SimpleEncoding,
@@ -373,6 +450,7 @@ impl LoadedFont {
             embedded: false,
             widths: HashMap::new(),
             default_width: 500.0,
+            cid_default_width: None,
             two_byte: false,
             encoding: SimpleEncoding::WinAnsi,
             differences: HashMap::new(),
@@ -430,6 +508,9 @@ impl LoadedFont {
         if let Some(w) = self.widths.get(&code) {
             return *w;
         }
+        if let Some(dw) = self.cid_default_width {
+            return dw;
+        }
         // Fall back to the font's own advance.
         if let (Some(data), Some(gid)) = (&self.data, self.resolved_gid(code)) {
             if let Ok(face) = ttf_parser::Face::parse(data, self.face_index) {
@@ -478,10 +559,23 @@ mod tests {
     }
 
     #[test]
+    fn standard_and_win_ansi_diverge_correctly() {
+        assert_eq!(decode_simple(0x27, SimpleEncoding::Standard), Some(0x2019));
+        assert_eq!(decode_simple(0x27, SimpleEncoding::WinAnsi), Some(0x0027));
+        assert_eq!(decode_simple(0x60, SimpleEncoding::Standard), Some(0x2018));
+        assert_eq!(decode_simple(0x60, SimpleEncoding::WinAnsi), Some(0x0060));
+        assert_eq!(decode_simple(0xAE, SimpleEncoding::Standard), Some(0xFB01));
+        assert_eq!(decode_simple(0xAE, SimpleEncoding::WinAnsi), Some(0x00AE));
+        assert_eq!(decode_simple(0xAF, SimpleEncoding::Standard), Some(0xFB02));
+        assert_eq!(decode_simple(0xAF, SimpleEncoding::WinAnsi), Some(0x00AF));
+    }
+
+    #[test]
     fn glyph_names() {
         assert_eq!(glyph_name_to_unicode("A"), Some(0x41));
         assert_eq!(glyph_name_to_unicode("bullet"), Some(0x2022));
         assert_eq!(glyph_name_to_unicode("uni20AC"), Some(0x20AC));
+        assert_eq!(glyph_name_to_unicode("uniab€"), None);
         assert_eq!(glyph_name_to_unicode("eacute"), None);
     }
 

@@ -78,8 +78,12 @@ pub mod permissions {
 pub struct SecurityHandler {
     /// The document file key.
     pub key: Vec<u8>,
-    /// Which cipher protects streams and strings.
+    /// Which cipher protects streams and strings (summary; prefers stream filter).
     pub method: Method,
+    /// Which cipher protects stream bodies (`/StmF`).
+    pub stream_method: Method,
+    /// Which cipher protects string objects (`/StrF`).
+    pub string_method: Method,
     /// The `/P` permission bitfield.
     pub permissions: i32,
     /// The revision (`/R`).
@@ -151,48 +155,69 @@ impl SecurityHandler {
             .cloned()
             .unwrap_or_default();
 
-        let mut method = match version {
+        let mut stream_method = match version {
             1 => Method::Rc4_40,
             2 => Method::Rc4_128,
             4 | 5 => Method::Aes256,
             _ => Method::Rc4_128,
         };
+        let mut string_method = stream_method;
         let mut key_bits = encrypt.get("Length").and_then(|o| o.as_i64()).unwrap_or(40) as usize;
 
-        // Revision 4 selects the cipher per crypt filter.
+        // Revision 4 selects stream and string ciphers independently via /StmF and /StrF.
+        // An explicit /Identity selection must be preserved instead of replaced by a fallback.
         if version == 4 && revision <= 4 {
-            method = Method::Identity;
             let stmf = encrypt
                 .get("StmF")
                 .and_then(|o| o.as_name())
                 .unwrap_or("Identity");
-            if let Some(cf) = crypt_filters.get(stmf).and_then(|o| o.as_dict()) {
-                let cfm = cf.get("CFM").and_then(|o| o.as_name()).unwrap_or("None");
-                method = match cfm {
-                    "V2" => Method::Rc4_128,
-                    "AESV2" => Method::Aes128,
-                    _ => Method::Identity,
-                };
-                if let Some(len) = cf.get("Length").and_then(|o| o.as_i64()) {
-                    // The /CF /Length is in bytes for legacy files.
-                    key_bits = if len <= 32 { (len as usize) * 8 } else { len as usize };
-                }
-            }
-            if method == Method::Identity {
-                // Fall back to the document-level crypt filter.
-                method = Method::Aes128;
+            let strf = encrypt
+                .get("StrF")
+                .and_then(|o| o.as_name())
+                .unwrap_or("Identity");
+            let (sm, s_bits) = resolve_crypt_filter(&crypt_filters, stmf);
+            let (tm, t_bits) = resolve_crypt_filter(&crypt_filters, strf);
+            stream_method = sm;
+            string_method = tm;
+            if let Some(bits) = s_bits.or(t_bits) {
+                key_bits = bits;
             }
         }
         if version == 5 {
-            method = Method::Aes256;
+            let stmf = encrypt
+                .get("StmF")
+                .and_then(|o| o.as_name())
+                .unwrap_or("StdCF");
+            let strf = encrypt
+                .get("StrF")
+                .and_then(|o| o.as_name())
+                .unwrap_or("StdCF");
+            let pick_v5 = |name: &str| -> Method {
+                if name == "Identity" {
+                    Method::Identity
+                } else if crypt_filters.contains_key(name) {
+                    resolve_crypt_filter(&crypt_filters, name).0
+                } else {
+                    Method::Aes256
+                }
+            };
+            stream_method = pick_v5(stmf);
+            string_method = pick_v5(strf);
         }
+        let method = if stream_method != Method::Identity {
+            stream_method
+        } else {
+            string_method
+        };
 
         if revision >= 5 {
             let file_key = derive_key_r6(password, &user_entry, &owner_entry, &user_key, &owner_key, revision)
                 .ok_or_else(|| Error::Password)?;
             return Ok(SecurityHandler {
                 key: file_key,
-                method: Method::Aes256,
+                method,
+                stream_method,
+                string_method,
                 permissions,
                 revision,
                 version,
@@ -242,6 +267,8 @@ impl SecurityHandler {
         Ok(SecurityHandler {
             key,
             method,
+            stream_method,
+            string_method,
             permissions,
             revision,
             version,
@@ -256,9 +283,9 @@ impl SecurityHandler {
         })
     }
 
-    /// Decrypt the bytes of one object (a string or a stream body).
-    pub fn decrypt(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
-        match self.method {
+    /// Decrypt bytes using an explicit crypt-filter method.
+    fn decrypt_with(&self, method: Method, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        match method {
             Method::Identity => Ok(data.to_vec()),
             Method::Aes256 => Ok(aes_decrypt(&self.key, data, 32)),
             Method::Rc4_40 | Method::Rc4_128 => {
@@ -272,20 +299,50 @@ impl SecurityHandler {
         }
     }
 
-    /// Encrypt the bytes of one object (a string or a stream body).
-    pub fn encrypt(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
-        match self.method {
+    /// Encrypt bytes using an explicit crypt-filter method.
+    fn encrypt_with(&self, method: Method, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        match method {
             Method::Identity => Ok(data.to_vec()),
-            Method::Aes256 => Ok(aes_encrypt(&self.key, data, 32)),
+            Method::Aes256 => aes_encrypt(&self.key, data, 32),
             Method::Rc4_40 | Method::Rc4_128 => {
                 let key = self.object_key(num, gen, false);
                 Ok(rc4(&key, data))
             }
             Method::Aes128 => {
                 let key = self.object_key(num, gen, true);
-                Ok(aes_encrypt(&key, data, 16))
+                aes_encrypt(&key, data, 16)
             }
         }
+    }
+
+    /// Decrypt the bytes of one object (using the summary method).
+    pub fn decrypt(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with(self.method, num, gen, data)
+    }
+
+    /// Decrypt a string object using `/StrF`.
+    pub fn decrypt_string(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with(self.string_method, num, gen, data)
+    }
+
+    /// Decrypt a stream body using `/StmF`.
+    pub fn decrypt_stream(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_with(self.stream_method, num, gen, data)
+    }
+
+    /// Encrypt the bytes of one object (using the summary method).
+    pub fn encrypt(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_with(self.method, num, gen, data)
+    }
+
+    /// Encrypt a string object using `/StrF`.
+    pub fn encrypt_string(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_with(self.string_method, num, gen, data)
+    }
+
+    /// Encrypt a stream body using `/StmF`.
+    pub fn encrypt_stream(&self, num: u32, gen: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_with(self.stream_method, num, gen, data)
     }
 
     /// Derive the per-object key (ISO 32000-2, Algorithm 1).
@@ -370,6 +427,8 @@ impl SecurityHandler {
         SecurityHandler {
             key,
             method: Method::Aes128,
+            stream_method: Method::Aes128,
+            string_method: Method::Aes128,
             permissions: permission_bits as i32,
             revision: 4,
             version: 4,
@@ -404,6 +463,8 @@ impl SecurityHandler {
         SecurityHandler {
             key,
             method: Method::Rc4_128,
+            stream_method: Method::Rc4_128,
+            string_method: Method::Rc4_128,
             permissions: permission_bits as i32,
             revision: 3,
             version: 2,
@@ -419,36 +480,40 @@ impl SecurityHandler {
         }
     }
 
-    /// Build a fresh AES-256 standard security handler (revision 6).
-    pub fn new_aes256(
+    /// Build a fresh AES-256 standard security handler (revision 6), propagating
+    /// OS randomness failures instead of falling back to weak PRNG output.
+    pub fn try_new_aes256(
         user_password: &str,
         owner_password: &str,
         permission_bits: u32,
         id0: &[u8],
-    ) -> SecurityHandler {
+    ) -> Result<SecurityHandler> {
         // Revision 6 derives every key from the passwords alone: the file
         // identifier is not part of the algorithm.
         let _ = id0;
+        let user_pw = truncate_password_r6(user_password.as_bytes());
+        let owner_pw = truncate_password_r6(owner_password.as_bytes());
+
         let mut file_key = [0u8; 32];
-        fill_random(&mut file_key);
+        fill_random(&mut file_key)?;
 
         let mut u = [0u8; 48];
-        fill_random(&mut u[32..40]);
-        fill_random(&mut u[40..48]);
-        let uh = hash_2b(user_password.as_bytes(), &u[32..40], &[]);
+        fill_random(&mut u[32..40])?;
+        fill_random(&mut u[40..48])?;
+        let uh = hash_2b(user_pw, &u[32..40], &[]);
         u[..32].copy_from_slice(&uh);
 
         let mut o = [0u8; 48];
-        fill_random(&mut o[32..40]);
-        fill_random(&mut o[40..48]);
-        let oh = hash_2b(owner_password.as_bytes(), &o[32..40], &u);
+        fill_random(&mut o[32..40])?;
+        fill_random(&mut o[40..48])?;
+        let oh = hash_2b(owner_pw, &o[32..40], &u);
         o[..32].copy_from_slice(&oh);
 
         // /UE wraps the file key with the user password.
-        let mut ue_key = hash_2b(user_password.as_bytes(), &u[40..48], &[]);
+        let mut ue_key = hash_2b(user_pw, &u[40..48], &[]);
         let ue = aes256_encrypt_no_pad(&ue_key, &file_key);
         // /OE wraps it with the owner password and the user entry as extra data.
-        let mut oe_key = hash_2b(owner_password.as_bytes(), &o[40..48], &u);
+        let mut oe_key = hash_2b(owner_pw, &o[40..48], &u);
         let oe = aes256_encrypt_no_pad(&oe_key, &file_key);
 
         // /Perms: permissions and "adb" marker, encrypted with the file key.
@@ -459,16 +524,18 @@ impl SecurityHandler {
         perms[9] = b'a';
         perms[10] = b'd';
         perms[11] = b'b';
-        fill_random(&mut perms[12..16]);
+        fill_random(&mut perms[12..16])?;
         let perms = aes256_encrypt_no_pad(&file_key, &perms);
 
         // Zeroise the transient intermediate keys.
         ue_key.iter_mut().for_each(|b| *b = 0);
         oe_key.iter_mut().for_each(|b| *b = 0);
 
-        SecurityHandler {
+        Ok(SecurityHandler {
             key: file_key.to_vec(),
             method: Method::Aes256,
+            stream_method: Method::Aes256,
+            string_method: Method::Aes256,
             permissions: permission_bits as i32,
             revision: 6,
             version: 5,
@@ -478,9 +545,22 @@ impl SecurityHandler {
             owner_key: oe,
             user_key: ue,
             perms,
-            crypt_filters: aes_crypt_filters(),
+            crypt_filters: aes256_crypt_filters(),
             id0: id0.to_vec(),
-        }
+        })
+    }
+
+    /// Build a fresh AES-256 standard security handler (revision 6).
+    ///
+    /// Prefer [`Self::try_new_aes256`] when the caller can propagate CSPRNG errors.
+    pub fn new_aes256(
+        user_password: &str,
+        owner_password: &str,
+        permission_bits: u32,
+        id0: &[u8],
+    ) -> SecurityHandler {
+        Self::try_new_aes256(user_password, owner_password, permission_bits, id0)
+            .expect("OS randomness unavailable for AES-256 key generation")
     }
 
     /// Serialise the `/Encrypt` dictionary for this handler.
@@ -502,8 +582,18 @@ impl SecurityHandler {
         }
         if self.version >= 4 {
             d.insert("CF".into(), Object::Dict(self.crypt_filters.clone()));
-            d.insert("StmF".into(), Object::name("StdCF"));
-            d.insert("StrF".into(), Object::name("StdCF"));
+            let stmf = if self.stream_method == Method::Identity {
+                "Identity"
+            } else {
+                "StdCF"
+            };
+            let strf = if self.string_method == Method::Identity {
+                "Identity"
+            } else {
+                "StdCF"
+            };
+            d.insert("StmF".into(), Object::name(stmf));
+            d.insert("StrF".into(), Object::name(strf));
         }
         if !self.encrypt_metadata {
             d.insert("EncryptMetadata".into(), Object::Bool(false));
@@ -512,12 +602,48 @@ impl SecurityHandler {
     }
 }
 
+fn resolve_crypt_filter(crypt_filters: &Dict, name: &str) -> (Method, Option<usize>) {
+    if name == "Identity" {
+        return (Method::Identity, None);
+    }
+    let Some(cf) = crypt_filters.get(name).and_then(|o| o.as_dict()) else {
+        return (Method::Identity, None);
+    };
+    let cfm = cf.get("CFM").and_then(|o| o.as_name()).unwrap_or("None");
+    let m = match cfm {
+        "V2" => Method::Rc4_128,
+        "AESV2" => Method::Aes128,
+        "AESV3" => Method::Aes256,
+        _ => Method::Identity,
+    };
+    let bits = cf.get("Length").and_then(|o| o.as_i64()).and_then(|len| {
+        if len <= 0 {
+            None
+        } else if len <= 32 {
+            Some((len as usize) * 8)
+        } else {
+            Some(len as usize)
+        }
+    });
+    (m, bits)
+}
+
 fn aes_crypt_filters() -> Dict {
     let mut cf = Dict::new();
     let mut std = Dict::new();
     std.insert("CFM".into(), Object::name("AESV2"));
     std.insert("AuthEvent".into(), Object::name("DocOpen"));
     std.insert("Length".into(), Object::Int(16));
+    cf.insert("StdCF".into(), Object::Dict(std));
+    cf
+}
+
+fn aes256_crypt_filters() -> Dict {
+    let mut cf = Dict::new();
+    let mut std = Dict::new();
+    std.insert("CFM".into(), Object::name("AESV3"));
+    std.insert("AuthEvent".into(), Object::name("DocOpen"));
+    std.insert("Length".into(), Object::Int(32));
     cf.insert("StdCF".into(), Object::Dict(std));
     cf
 }
@@ -587,17 +713,17 @@ fn aes_decrypt(key: &[u8], data: &[u8], key_len: usize) -> Vec<u8> {
     out
 }
 
-fn aes_encrypt(key: &[u8], data: &[u8], key_len: usize) -> Vec<u8> {
+fn aes_encrypt(key: &[u8], data: &[u8], key_len: usize) -> Result<Vec<u8>> {
     let mut padded = data.to_vec();
     let pad = 16 - (padded.len() % 16);
     padded.extend(std::iter::repeat(pad as u8).take(pad));
     let mut iv = [0u8; 16];
-    fill_random(&mut iv);
+    fill_random(&mut iv)?;
     let body = encrypt_body(key, key_len, &iv, &padded);
     let mut out = Vec::with_capacity(16 + body.len());
     out.extend_from_slice(&iv);
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 fn encrypt_body(key: &[u8], key_len: usize, iv: &[u8], data: &[u8]) -> Vec<u8> {
@@ -644,42 +770,15 @@ fn strip_pkcs7(out: &mut Vec<u8>) {
     }
 }
 
-fn fill_random(dest: &mut [u8]) {
-    // The OS is the only portable source of entropy available without a crate.
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(dest).is_ok() {
-                return;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn SystemFunction036(buffer: *mut u8, len: u32) -> u8;
-        }
-        // RtlGenRandom is exported from advapi32 as SystemFunction036.
-        let ok = unsafe { SystemFunction036(dest.as_mut_ptr(), dest.len() as u32) };
-        if ok == 1 {
-            return;
-        }
-    }
-    // Last resort: mix the clock, a counter and the address space.
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E3779B97F4A7C15);
-    let mut x = nanos ^ (dest.as_ptr() as u64) ^ 0xA5A5_5A5A_C3C3_3C3C;
-    for slot in dest.iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *slot = (x >> 24) as u8;
-    }
+fn fill_random(dest: &mut [u8]) -> Result<()> {
+    getrandom::getrandom(dest)
+        .map_err(|e| Error::Filter(format!("OS randomness unavailable: {e}")))
+}
+
+/// ISO 32000-2 §7.6.4.3.3: Revision 6 uses at most the first 127 bytes of the
+/// UTF-8 password before hashing.
+fn truncate_password_r6(password: &[u8]) -> &[u8] {
+    &password[..password.len().min(127)]
 }
 
 // ------------------------------------------------------- key derivation, R2-R4
@@ -883,7 +982,7 @@ fn derive_key_r6(
 ) -> Option<Vec<u8>> {
     let hash = |pw: &[u8], salt: &[u8], udata: &[u8]| -> Vec<u8> {
         if revision >= 6 {
-            hash_2b(pw, salt, udata)
+            hash_2b(truncate_password_r6(pw), salt, udata)
         } else {
             let mut input = Vec::new();
             input.extend_from_slice(pw);
@@ -893,7 +992,7 @@ fn derive_key_r6(
         }
     };
 
-    if user_entry.len() >= 40 && user_key.len() >= 32 {
+    if user_entry.len() >= 48 && user_key.len() >= 32 {
         let computed = hash(password, &user_entry[32..40], &[]);
         if computed[..32] == user_entry[..32] {
             let wrap = hash(password, &user_entry[40..48], &[]);
@@ -970,9 +1069,9 @@ pub fn describe(encrypt: &Dict, id0: &[u8]) -> EncryptionInfo {
     }
 }
 
-/// Crypt filter map reused by the writer.
+/// Crypt filter map reused by the writer (AES-256 / revision 6 default).
 pub fn default_crypt_filters() -> Dict {
-    aes_crypt_filters()
+    aes256_crypt_filters()
 }
 
 /// Cache used by tests and callers that need object-key bookkeeping.
@@ -1002,7 +1101,7 @@ mod tests {
     fn aes_round_trip() {
         let key = [7u8; 32];
         let data = b"the quick brown fox jumps over the lazy dog";
-        let enc = aes_encrypt(&key, data, 32);
+        let enc = aes_encrypt(&key, data, 32).unwrap();
         assert_ne!(enc, data);
         let dec = aes_decrypt(&key, &enc, 32);
         assert_eq!(dec, data);
@@ -1079,6 +1178,97 @@ mod tests {
         let a = h.object_key(1, 0, true);
         let b = h.object_key(2, 0, true);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn aes256_declares_aesv3_length_32() {
+        let h = SecurityHandler::try_new_aes256("pw", "owner", permissions::ALL, b"id").unwrap();
+        let d = h.encrypt_dict();
+        let cf = d.get("CF").and_then(|o| o.as_dict()).unwrap();
+        let std = cf.get("StdCF").and_then(|o| o.as_dict()).unwrap();
+        assert_eq!(std.get("CFM").and_then(|o| o.as_name()), Some("AESV3"));
+        assert_eq!(std.get("Length").and_then(|o| o.as_i64()), Some(32));
+        let def = default_crypt_filters();
+        let def_std = def.get("StdCF").and_then(|o| o.as_dict()).unwrap();
+        assert_eq!(def_std.get("CFM").and_then(|o| o.as_name()), Some("AESV3"));
+        assert_eq!(def_std.get("Length").and_then(|o| o.as_i64()), Some(32));
+    }
+
+    #[test]
+    fn aes256_rejects_truncated_user_entry() {
+        let h = SecurityHandler::new_aes256("", "owner", permissions::ALL, b"id");
+        let truncated_u = &h.user_entry[..40];
+        assert!(derive_key_r6(
+            b"",
+            truncated_u,
+            &h.owner_entry,
+            &h.user_key,
+            &h.owner_key,
+            6,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn r6_truncates_passwords_to_127_bytes() {
+        let long_pw = "a".repeat(150);
+        let h = SecurityHandler::new_aes256(&long_pw, &long_pw, permissions::ALL, b"id");
+        let prefix_127 = &long_pw.as_bytes()[..127];
+        let prefix_126 = &long_pw.as_bytes()[..126];
+        assert_eq!(
+            derive_key_r6(
+                long_pw.as_bytes(),
+                &h.user_entry,
+                &h.owner_entry,
+                &h.user_key,
+                &h.owner_key,
+                6,
+            ),
+            Some(h.key.clone())
+        );
+        assert_eq!(
+            derive_key_r6(
+                prefix_127,
+                &h.user_entry,
+                &h.owner_entry,
+                &h.user_key,
+                &h.owner_key,
+                6,
+            ),
+            Some(h.key.clone())
+        );
+        assert!(derive_key_r6(
+            prefix_126,
+            &h.user_entry,
+            &h.owner_entry,
+            &h.user_key,
+            &h.owner_key,
+            6,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn separate_stmf_and_strf_preserve_identity() {
+        let base = SecurityHandler::new_aes128("pw", "owner", permissions::ALL, b"0123456789abcdef");
+        let mut d = base.encrypt_dict();
+        d.insert("StmF".into(), Object::name("StdCF"));
+        d.insert("StrF".into(), Object::name("Identity"));
+        let h = SecurityHandler::from_encrypt(&d, b"0123456789abcdef", b"pw").unwrap();
+        assert_eq!(h.stream_method, Method::Aes128);
+        assert_eq!(h.string_method, Method::Identity);
+        assert_eq!(h.decrypt_string(3, 0, b"plain").unwrap(), b"plain");
+        let enc_stream = h.encrypt_stream(3, 0, b"body").unwrap();
+        assert_ne!(enc_stream, b"body");
+        assert_eq!(h.decrypt_stream(3, 0, &enc_stream).unwrap(), b"body");
+
+        // Explicit Identity for both must stay Identity rather than falling back to AES-128.
+        d.insert("StmF".into(), Object::name("Identity"));
+        d.insert("StrF".into(), Object::name("Identity"));
+        let id_h = SecurityHandler::from_encrypt(&d, b"0123456789abcdef", b"pw").unwrap();
+        assert_eq!(id_h.stream_method, Method::Identity);
+        assert_eq!(id_h.string_method, Method::Identity);
+        assert_eq!(id_h.method, Method::Identity);
     }
 }
 

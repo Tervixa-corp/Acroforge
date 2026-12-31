@@ -74,7 +74,9 @@ impl Metadata {
         put("Producer", &self.producer);
         put("CreationDate", &self.creation_date);
         put("ModDate", &self.mod_date);
-        put("Trapped", &self.trapped);
+        if !self.trapped.is_empty() {
+            d.insert("Trapped".to_string(), Object::name(&self.trapped));
+        }
         d
     }
 
@@ -94,7 +96,11 @@ impl Metadata {
             producer: text("Producer"),
             creation_date: text("CreationDate"),
             mod_date: text("ModDate"),
-            trapped: text("Trapped"),
+            trapped: d
+                .get("Trapped")
+                .and_then(|o| o.as_name())
+                .map(str::to_string)
+                .unwrap_or_default(),
         }
     }
 }
@@ -128,8 +134,19 @@ pub fn write(doc: &Document, meta: &Metadata) -> Result<Vec<u8>> {
 
     let next = next_object_number(doc).max(info_ref.num + 1);
     let mut writer = IncrementalWriter::new(doc.raw_bytes(), &trailer, next);
+    if let Some(sec) = doc.security() {
+        writer.set_security(sec.clone());
+    }
     writer.put(info_ref.num, Object::Dict(meta.to_dict()));
     writer.finish()
+}
+
+pub(crate) fn incremental_writer(doc: &Document) -> IncrementalWriter<'_> {
+    let mut w = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_object_number(doc));
+    if let Some(sec) = doc.security() {
+        w.set_security(sec.clone());
+    }
+    w
 }
 
 /// The first object number that is definitely unused.
@@ -259,6 +276,35 @@ mod tests {
         assert_eq!(back.title, meta.title);
         assert_eq!(back.author, meta.author);
         assert_eq!(back.keywords, meta.keywords);
+    }
+
+    #[test]
+    fn trapped_round_trips_as_pdf_name() {
+        let session = Session::from_bytes(crate::blank_document(), None).unwrap();
+        let doc = session.document();
+        let mut meta = Metadata::default();
+        meta.trapped = "True".to_string();
+
+        let bytes = write(doc, &meta).unwrap();
+        let reopened = Document::from_bytes(bytes).unwrap();
+        let info = reopened
+            .trailer()
+            .get("Info")
+            .map(|o| reopened.resolve(o))
+            .unwrap();
+        assert_eq!(
+            info.as_dict().and_then(|d| d.get("Trapped")).and_then(|o| o.as_name()),
+            Some("True")
+        );
+        let back = read(&reopened);
+        assert_eq!(back.trapped, "True");
+
+        // Re-saving metadata preserves /Trapped /True instead of dropping it.
+        let mut meta2 = back;
+        meta2.title = "Updated".to_string();
+        let bytes2 = write(&reopened, &meta2).unwrap();
+        let reopened2 = Document::from_bytes(bytes2).unwrap();
+        assert_eq!(read(&reopened2).trapped, "True");
     }
 
     #[test]

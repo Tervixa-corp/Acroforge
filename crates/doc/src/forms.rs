@@ -20,7 +20,6 @@ use acroforge_cos::{
 use acroforge_ops::{collect_pages, rect_of};
 
 use crate::annotate::escape_pdf;
-use crate::metadata::next_object_number;
 
 /// What kind of control a field is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,7 +393,7 @@ pub fn set_field(doc: &Document, name: &str, value: &str) -> Result<Vec<u8>> {
         )));
     };
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_object_number(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
 
     // A checkbox or radio group switches widget appearance state.
     let toggle = matches!(field.kind, FieldKind::CheckBox | FieldKind::RadioGroup);
@@ -438,11 +437,13 @@ pub fn set_field(doc: &Document, name: &str, value: &str) -> Result<Vec<u8>> {
             let state_name = if value.is_empty() || value == "Off" {
                 "Off".to_string()
             } else if matches!(field.kind, FieldKind::RadioGroup) {
-                // Radio widgets keep their own on-state name.
-                if widget.state != "Off" && !widget.state.is_empty() {
-                    widget.state.clone()
-                } else {
+                let states = widget_on_states(doc, &wdict);
+                if states.iter().any(|s| s == &on_state)
+                    || (states.is_empty() && widget.state == on_state)
+                {
                     on_state.clone()
+                } else {
+                    "Off".to_string()
                 }
             } else {
                 on_state.clone()
@@ -486,13 +487,33 @@ pub fn set_field(doc: &Document, name: &str, value: &str) -> Result<Vec<u8>> {
     writer.finish()
 }
 
+fn widget_on_states(doc: &Document, widget: &Dict) -> Vec<String> {
+    let Some(ap) = widget.get("AP").map(|o| doc.resolve(o)) else {
+        return Vec::new();
+    };
+    let Some(ap_dict) = ap.as_dict() else {
+        return Vec::new();
+    };
+    let Some(normal) = ap_dict.get("N").map(|o| doc.resolve(o)) else {
+        return Vec::new();
+    };
+    let Some(states) = normal.as_dict() else {
+        return Vec::new();
+    };
+    states
+        .keys()
+        .filter(|k| k.as_str() != "Off")
+        .cloned()
+        .collect()
+}
+
 fn field_font_size(widget: &Dict) -> f64 {
     if let Some(size) = widget.get("DA").and_then(|o| o.as_str_bytes()) {
         let text = String::from_utf8_lossy(size);
         let tokens: Vec<&str> = text.split_whitespace().collect();
         for (i, token) in tokens.iter().enumerate() {
-            if *token == "Tf" && i >= 2 {
-                if let Ok(v) = tokens[i - 2].parse::<f64>() {
+            if *token == "Tf" && i >= 1 {
+                if let Ok(v) = tokens[i - 1].parse::<f64>() {
                     if v > 0.0 {
                         return v;
                     }
@@ -590,6 +611,177 @@ fn widget_appearance(value: &str, widget: &Dict, field: &Field) -> Stream {
 // flattening
 // ---------------------------------------------------------------------------
 
+fn toggle_appearance(checked: bool, radio: bool, rect: [f64; 4]) -> Stream {
+    let width = (rect[2] - rect[0]).abs().max(4.0);
+    let height = (rect[3] - rect[1]).abs().max(4.0);
+    let mut content = String::from("q\n1 1 1 rg\n0 0 0 RG\n0.8 w\n");
+    if radio {
+        let rx = (width * 0.5 - 1.0).max(1.0);
+        let ry = (height * 0.5 - 1.0).max(1.0);
+        let cx = width * 0.5;
+        let cy = height * 0.5;
+        const K: f64 = 0.5522847498;
+        let (kx, ky) = (rx * K, ry * K);
+        content.push_str(&format!(
+            "{:.4} {cy:.4} m {:.4} {:.4} {:.4} {:.4} {cx:.4} {:.4} c \
+             {:.4} {:.4} {:.4} {:.4} {:.4} {cy:.4} c \
+             {:.4} {:.4} {:.4} {:.4} {cx:.4} {:.4} c \
+             {:.4} {:.4} {:.4} {:.4} {:.4} {cy:.4} c B\n",
+            cx + rx, cx + rx, cy + ky, cx + kx, cy + ry, cy + ry,
+            cx - kx, cy + ry, cx - rx, cy + ky, cx - rx,
+            cx - rx, cy - ky, cx - kx, cy - ry, cy - ry,
+            cx + kx, cy - ry, cx + rx, cy - ky, cx + rx,
+        ));
+        if checked {
+            let (irx, iry) = ((rx * 0.45).max(0.5), (ry * 0.45).max(0.5));
+            let (ikx, iky) = (irx * K, iry * K);
+            content.push_str(&format!(
+                "0 0 0 rg\n{:.4} {cy:.4} m {:.4} {:.4} {:.4} {:.4} {cx:.4} {:.4} c \
+                 {:.4} {:.4} {:.4} {:.4} {:.4} {cy:.4} c \
+                 {:.4} {:.4} {:.4} {:.4} {cx:.4} {:.4} c \
+                 {:.4} {:.4} {:.4} {:.4} {:.4} {cy:.4} c f\n",
+                cx + irx, cx + irx, cy + iky, cx + ikx, cy + iry, cy + iry,
+                cx - ikx, cy + iry, cx - irx, cy + iky, cx - irx,
+                cx - irx, cy - iky, cx - ikx, cy - iry, cy - iry,
+                cx + ikx, cy - iry, cx + irx, cy - iky, cx + irx,
+            ));
+        }
+    } else {
+        content.push_str(&format!(
+            "0.4 0.4 {:.4} {:.4} re B\n",
+            (width - 0.8).max(1.0),
+            (height - 0.8).max(1.0)
+        ));
+        if checked {
+            content.push_str(&format!(
+                "1.4 w\n{:.4} {:.4} m {:.4} {:.4} l {:.4} {:.4} l S\n",
+                width * 0.22,
+                height * 0.50,
+                width * 0.42,
+                height * 0.25,
+                width * 0.78,
+                height * 0.78,
+            ));
+        }
+    }
+    content.push_str("Q\n");
+    let mut dict = Dict::new();
+    dict.insert("Type".into(), Object::name("XObject"));
+    dict.insert("Subtype".into(), Object::name("Form"));
+    dict.insert(
+        "BBox".into(),
+        Object::Array(vec![
+            Object::Int(0),
+            Object::Int(0),
+            Object::Real(width),
+            Object::Real(height),
+        ]),
+    );
+    Stream::new(dict, content.into_bytes())
+}
+
+fn resolve_widget_appearance(
+    doc: &Document,
+    writer: &mut IncrementalWriter<'_>,
+    widget_dict: &Dict,
+    field: Option<&Field>,
+) -> Result<Option<(u32, [f64; 4])>> {
+    let Some(rect) = widget_dict.get("Rect").and_then(rect_of) else {
+        return Err(Error::Unsupported(
+            "cannot flatten form widget without a valid /Rect".into(),
+        ));
+    };
+    let state = widget_dict
+        .get("AS")
+        .and_then(|o| o.as_name())
+        .or_else(|| widget_dict.get("V").and_then(|o| o.as_name()))
+        .unwrap_or("Off");
+
+    if let Some(ap) = widget_dict
+        .get("AP")
+        .map(|o| doc.resolve(o))
+        .and_then(|o| o.as_dict().cloned())
+    {
+        if let Some(n_entry) = ap.get("N") {
+            let resolved_n = doc.resolve(n_entry);
+            match resolved_n {
+                Object::Stream(s) => {
+                    let s_num = match n_entry {
+                        Object::Ref(r) => r.num,
+                        _ => writer.allocate(Object::Stream(s.clone())).num,
+                    };
+                    let bbox = s.dict.get("BBox").and_then(rect_of).unwrap_or(rect);
+                    return Ok(Some((s_num, bbox)));
+                }
+                Object::Dict(state_map) => {
+                    if let Some(entry) = state_map.get(state) {
+                        let resolved_s = doc.resolve(entry);
+                        if let Object::Stream(s) = resolved_s {
+                            let s_num = match entry {
+                                Object::Ref(r) => r.num,
+                                _ => writer.allocate(Object::Stream(s.clone())).num,
+                            };
+                            let bbox = s.dict.get("BBox").and_then(rect_of).unwrap_or(rect);
+                            return Ok(Some((s_num, bbox)));
+                        }
+                        return Err(Error::Unsupported(format!(
+                            "cannot flatten widget appearance state '/{state}'"
+                        )));
+                    }
+                    // No entry for `/Off` means intentionally blank when unchecked.
+                    if state == "Off" {
+                        return Ok(None);
+                    }
+                    // Fall through to synthesize missing toggle appearance below.
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "cannot flatten widget with invalid /AP /N entry".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Generate missing appearances when possible so no visible widget value is dropped.
+    if let Some(f) = field {
+        match f.kind {
+            FieldKind::CheckBox | FieldKind::RadioGroup => {
+                let checked = state != "Off" && !state.is_empty()
+                    || (widget_dict.get("AS").is_none() && f.is_checked());
+                let radio = matches!(f.kind, FieldKind::RadioGroup);
+                let ap_stream = toggle_appearance(checked, radio, rect);
+                let bbox = ap_stream.dict.get("BBox").and_then(rect_of).unwrap_or(rect);
+                let ap_ref = writer.allocate(Object::Stream(ap_stream));
+                return Ok(Some((ap_ref.num, bbox)));
+            }
+            FieldKind::Text { .. } | FieldKind::ComboBox { .. } | FieldKind::ListBox { .. } => {
+                if !f.value.is_empty() {
+                    let ap_stream = widget_appearance(&f.value, widget_dict, f);
+                    let bbox = ap_stream.dict.get("BBox").and_then(rect_of).unwrap_or(rect);
+                    let ap_ref = writer.allocate(Object::Stream(ap_stream));
+                    return Ok(Some((ap_ref.num, bbox)));
+                }
+                return Ok(None);
+            }
+            FieldKind::PushButton | FieldKind::Signature => {
+                // Unsigned signature/pushbutton without an appearance stream has nothing to bake.
+                return Ok(None);
+            }
+            FieldKind::Unknown => {
+                return Err(Error::Unsupported(format!(
+                    "cannot flatten unsupported widget '{}'",
+                    f.name
+                )));
+            }
+        }
+    }
+
+    Err(Error::Unsupported(
+        "cannot flatten form widget without resolvable field metadata or appearance".into(),
+    ))
+}
+
 /// Bake every widget appearance into page content and drop the form.
 ///
 /// The result looks identical in any viewer (the appearances become page
@@ -600,55 +792,47 @@ pub fn flatten(doc: &Document) -> Result<Vec<u8>> {
         return Err(Error::Unsupported("document has no catalog".into()));
     };
 
-    // Widget object numbers, so they can be removed from `/Annots`.
-    let mut widget_nums: Vec<u32> = Vec::new();
-    for field in read_fields(doc)? {
-        for w in field.widgets {
+    // Widget object numbers -> owning field metadata, so appearances can be
+    // resolved or synthesized safely before any widget is removed.
+    let fields = read_fields(doc)?;
+    let mut widget_fields: HashMap<u32, Field> = HashMap::new();
+    for field in &fields {
+        for w in &field.widgets {
             if let Some(n) = w.ref_num {
-                widget_nums.push(n);
+                widget_fields.insert(n, field.clone());
             }
         }
     }
 
     let pages = collect_pages(doc)?;
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_object_number(doc));
-    let mut flattened_any = false;
+    let mut writer = crate::metadata::incremental_writer(doc);
 
     for page in &pages {
         let Some(page_ref) = page.r else { continue };
 
-        // 1. Collect drawable widget appearances.
+        // 1. Collect/synthesize drawable widget appearances. Any failure aborts
+        //    before removing widgets or `/AcroForm`.
         let mut draws: Vec<(u32, [f64; 4], [f64; 4])> = Vec::new();
         for entry in page.annots() {
             let num = match entry {
                 Object::Ref(r) => r.num,
                 _ => continue,
             };
-            if !widget_nums.contains(&num) {
+            let Some(field) = widget_fields.get(&num) else {
                 continue;
+            };
+            let obj = doc.get_ref(Ref::new(num, 0))?;
+            let dict = obj.as_dict().ok_or_else(|| {
+                Error::Unsupported(format!("widget object {num} is not a dictionary"))
+            })?;
+            let rect = dict.get("Rect").and_then(rect_of).ok_or_else(|| {
+                Error::Unsupported(format!("widget object {num} is missing /Rect"))
+            })?;
+            if let Some((stream_num, bbox)) =
+                resolve_widget_appearance(doc, &mut writer, dict, Some(field))?
+            {
+                draws.push((stream_num, rect, bbox));
             }
-            let Ok(obj) = doc.get_ref(Ref::new(num, 0)) else {
-                continue;
-            };
-            let Some(dict) = obj.as_dict() else { continue };
-            let Some(ap) = dict.get("AP").map(|o| doc.resolve(o)) else {
-                continue;
-            };
-            let Some(ap) = ap.as_dict() else { continue };
-            let Some(stream_ref) = ap.get("N") else { continue };
-            let stream_num = match stream_ref {
-                Object::Ref(r) => r.num,
-                _ => continue,
-            };
-            let Some(rect) = dict.get("Rect").and_then(rect_of) else {
-                continue;
-            };
-            let bbox = doc
-                .get_ref(Ref::new(stream_num, 0))
-                .ok()
-                .and_then(|o| o.as_dict().and_then(|d| d.get("BBox")).and_then(rect_of))
-                .unwrap_or(rect);
-            draws.push((stream_num, rect, bbox));
         }
 
         let mut page_dict = page.dict.clone();
@@ -656,7 +840,7 @@ pub fn flatten(doc: &Document) -> Result<Vec<u8>> {
             .annots()
             .into_iter()
             .filter(|o| match o {
-                Object::Ref(r) => !widget_nums.contains(&r.num),
+                Object::Ref(r) => !widget_fields.contains_key(&r.num),
                 _ => true,
             })
             .collect();
@@ -665,35 +849,9 @@ pub fn flatten(doc: &Document) -> Result<Vec<u8>> {
         if draws.is_empty() && !annots_changed {
             continue;
         }
-        flattened_any = true;
 
         if !draws.is_empty() {
-            // 2. Build one content stream that draws them all.
-            let mut content = String::from("q\n");
-            let mut xobjects = Dict::new();
-            for (i, (stream_num, rect, bbox)) in draws.iter().enumerate() {
-                let bw = (bbox[2] - bbox[0]).abs().max(1e-6);
-                let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
-                let sx = (rect[2] - rect[0]) / bw;
-                let sy = (rect[3] - rect[1]) / bh;
-                let name = format!("AFf{i}");
-                content.push_str("q\n");
-                content.push_str(&format!(
-                    "{sx:.6} 0 0 {sy:.6} {tx:.4} {ty:.4} cm\n",
-                    sx = sx,
-                    sy = sy,
-                    tx = rect[0] - bbox[0] * sx,
-                    ty = rect[1] - bbox[1] * sy,
-                ));
-                content.push_str(&format!("/{name} Do\nQ\n", name = name));
-                xobjects.insert(name, Object::Ref(Ref::new(*stream_num, 0)));
-            }
-            content.push_str("Q\n");
-            let draw_stream =
-                writer.allocate(Object::Stream(Stream::new(Dict::new(), content.into_bytes())));
-
-            // 3. Point the page at a fresh resources dictionary that has the
-            //    XObjects, leaving the original untouched for other pages.
+            // 2. Read existing XObject names first to avoid colliding on repeated flattens.
             let mut resources = page
                 .effective("Resources")
                 .map(|o| doc.resolve(o))
@@ -704,29 +862,77 @@ pub fn flatten(doc: &Document) -> Result<Vec<u8>> {
                 .map(|o| doc.resolve(o))
                 .and_then(|o| o.as_dict().cloned())
                 .unwrap_or_default();
-            for (k, v) in xobjects {
-                existing.insert(k, v);
+
+            let mut content = String::from("q\n");
+            let mut next_name_idx = 0usize;
+            for (stream_num, rect, bbox) in &draws {
+                let bw = (bbox[2] - bbox[0]).abs().max(1e-6);
+                let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
+                let sx = (rect[2] - rect[0]) / bw;
+                let sy = (rect[3] - rect[1]) / bh;
+                let name = loop {
+                    let cand = format!("AFf{next_name_idx}");
+                    next_name_idx += 1;
+                    if !existing.contains_key(&cand) {
+                        break cand;
+                    }
+                };
+                content.push_str("q\n");
+                content.push_str(&format!(
+                    "{sx:.6} 0 0 {sy:.6} {tx:.4} {ty:.4} cm\n",
+                    sx = sx,
+                    sy = sy,
+                    tx = rect[0] - bbox[0] * sx,
+                    ty = rect[1] - bbox[1] * sy,
+                ));
+                content.push_str(&format!("/{name} Do\nQ\n", name = name));
+                existing.insert(name, Object::Ref(Ref::new(*stream_num, 0)));
             }
+            content.push_str("Q\n");
+            let draw_stream =
+                writer.allocate(Object::Stream(Stream::new(Dict::new(), content.into_bytes())));
+
             resources.insert("XObject".into(), Object::Dict(existing));
             let resources_ref = writer.allocate(Object::Dict(resources));
 
-            // 4. Append the drawing stream to the page content.
-            let contents = match page.dict.get("Contents") {
+            // 3. Wrap original page content in balanced q/Q and resolve indirect /Contents arrays.
+            let save_ref = writer.allocate(Object::Stream(Stream::new(Dict::new(), b"q\n".to_vec())));
+            let restore_ref =
+                writer.allocate(Object::Stream(Stream::new(Dict::new(), b"\nQ\n".to_vec())));
+            let mut parts = Vec::new();
+            match page.dict.get("Contents") {
                 Some(Object::Array(items)) => {
-                    let mut items = items.clone();
-                    items.push(Object::Ref(draw_stream));
-                    Object::Array(items)
+                    parts.push(Object::Ref(save_ref));
+                    parts.extend(items.iter().cloned());
+                    parts.push(Object::Ref(restore_ref));
                 }
-                Some(Object::Ref(r)) => {
-                    Object::Array(vec![Object::Ref(*r), Object::Ref(draw_stream)])
+                Some(Object::Ref(r)) => match doc.get_ref(*r) {
+                    Ok(Object::Array(items)) => {
+                        parts.push(Object::Ref(save_ref));
+                        parts.extend(items.iter().cloned());
+                        parts.push(Object::Ref(restore_ref));
+                    }
+                    Ok(Object::Stream(_)) => {
+                        parts.push(Object::Ref(save_ref));
+                        parts.push(Object::Ref(*r));
+                        parts.push(Object::Ref(restore_ref));
+                    }
+                    _ => {}
+                },
+                Some(Object::Stream(s)) => {
+                    let orig_ref = writer.allocate(Object::Stream(s.clone()));
+                    parts.push(Object::Ref(save_ref));
+                    parts.push(Object::Ref(orig_ref));
+                    parts.push(Object::Ref(restore_ref));
                 }
-                _ => Object::Ref(draw_stream),
-            };
-            page_dict.insert("Contents".into(), contents);
+                _ => {}
+            }
+            parts.push(Object::Ref(draw_stream));
+            page_dict.insert("Contents".into(), Object::Array(parts));
             page_dict.insert("Resources".into(), Object::Ref(resources_ref));
         }
 
-        // 5. Drop the widgets, keeping any other annotation.
+        // 4. Drop the widgets, keeping any other annotation.
         if remaining.is_empty() {
             page_dict.remove("Annots");
         } else {
@@ -734,11 +940,6 @@ pub fn flatten(doc: &Document) -> Result<Vec<u8>> {
         }
 
         writer.put(page_ref.num, Object::Dict(page_dict));
-    }
-
-    if !flattened_any {
-        // Nothing to bake, but the form still has to go — a form with no
-        // widgets is dead weight and confuses every viewer.
     }
 
     let mut catalog = doc
@@ -907,5 +1108,152 @@ mod tests {
     fn a_missing_field_is_an_error_not_a_panic() {
         let doc = Document::from_bytes(form_pdf()).unwrap();
         assert!(set_field(&doc, "nope", "x").is_err());
+    }
+
+    #[test]
+    fn field_font_size_parses_size_before_tf() {
+        let mut d = Dict::new();
+        d.insert("DA".into(), Object::Str(b"/Helv 10 Tf 0 g".to_vec()));
+        assert!((field_font_size(&d) - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radio_group_switches_other_widgets_off() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let ap_a = b.add_stream(
+            Object::dict([
+                ("Type", Object::name("XObject")),
+                ("Subtype", Object::name("Form")),
+                ("BBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(12), Object::Int(12)])),
+            ])
+            .as_dict()
+            .unwrap()
+            .clone(),
+            b"0 0 12 12 re f".to_vec(),
+        );
+        let ap_b = b.add_stream(
+            Object::dict([
+                ("Type", Object::name("XObject")),
+                ("Subtype", Object::name("Form")),
+                ("BBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(12), Object::Int(12)])),
+            ])
+            .as_dict()
+            .unwrap()
+            .clone(),
+            b"0 0 12 12 re f".to_vec(),
+        );
+        let parent_ref = b.add(Object::Null);
+        let wa = b.add(Object::dict([
+            ("Type", Object::name("Annot")),
+            ("Subtype", Object::name("Widget")),
+            ("Parent", Object::Ref(parent_ref)),
+            ("AS", Object::name("A")),
+            ("Rect", Object::Array(vec![Object::Int(10), Object::Int(10), Object::Int(22), Object::Int(22)])),
+            ("AP", Object::dict([("N", Object::dict([("A", Object::Ref(ap_a))]))])),
+        ]));
+        let wb = b.add(Object::dict([
+            ("Type", Object::name("Annot")),
+            ("Subtype", Object::name("Widget")),
+            ("Parent", Object::Ref(parent_ref)),
+            ("AS", Object::name("Off")),
+            ("Rect", Object::Array(vec![Object::Int(30), Object::Int(10), Object::Int(42), Object::Int(22)])),
+            ("AP", Object::dict([("N", Object::dict([("B", Object::Ref(ap_b))]))])),
+        ]));
+        b.set(
+            parent_ref,
+            Object::dict([
+                ("FT", Object::name("Btn")),
+                ("Ff", Object::Int(FF_RADIO)),
+                ("T", Object::Str(b"choice".to_vec())),
+                ("V", Object::name("A")),
+                ("Kids", Object::Array(vec![Object::Ref(wa), Object::Ref(wb)])),
+            ]),
+        );
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            ("MediaBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(200), Object::Int(200)])),
+            ("Annots", Object::Array(vec![Object::Ref(wa), Object::Ref(wb)])),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let acroform = b.add(Object::dict([(
+            "Fields",
+            Object::Array(vec![Object::Ref(parent_ref)]),
+        )]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+            ("AcroForm", Object::Ref(acroform)),
+        ]));
+        b.root = Some(root);
+
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let next = set_field(&doc, "choice", "B").unwrap();
+        let doc2 = Document::from_bytes(next).unwrap();
+        let a_as = doc2.get_ref(wa).unwrap().as_dict().unwrap().get("AS").and_then(|o| o.as_name()).map(str::to_string);
+        let b_as = doc2.get_ref(wb).unwrap().as_dict().unwrap().get("AS").and_then(|o| o.as_name()).map(str::to_string);
+        assert_eq!(a_as.as_deref(), Some("Off"));
+        assert_eq!(b_as.as_deref(), Some("B"));
+
+        // Flatten resolves the state dict `/AP /N << /B ... >>` and bakes `/AFf0`.
+        let flat = flatten(&doc2).unwrap();
+        let doc3 = Document::from_bytes(flat).unwrap();
+        let pages = collect_pages(&doc3).unwrap();
+        let content = String::from_utf8_lossy(&acroforge_ops::page_content_bytes(&doc3, &pages[0])).into_owned();
+        assert!(content.contains("/AFf0 Do"), "expected baked radio appearance: {content}");
+    }
+
+    #[test]
+    fn flatten_isolates_graphics_state_resolves_contents_array_and_avoids_xobj_collision() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = b.add(Object::Null);
+        let orig_c = b.add_stream(Dict::new(), b"2 0 0 2 0 0 cm".to_vec());
+        let contents_arr = b.add(Object::Array(vec![Object::Ref(orig_c)]));
+        let page = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            ("MediaBox", Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(200), Object::Int(200)])),
+            ("Contents", Object::Ref(contents_arr)),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(page)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+        ]));
+        b.root = Some(root);
+
+        let d0 = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let d1_bytes = crate::advanced::create_text_field(&d0, 0, "F1", [10.0, 10.0, 80.0, 30.0], "First").unwrap();
+        let f1 = flatten(&Document::from_bytes(d1_bytes).unwrap()).unwrap();
+        let d2_bytes = crate::advanced::create_text_field(&Document::from_bytes(f1).unwrap(), 0, "F2", [10.0, 50.0, 80.0, 70.0], "Second").unwrap();
+        let f2 = flatten(&Document::from_bytes(d2_bytes).unwrap()).unwrap();
+        let final_doc = Document::from_bytes(f2).unwrap();
+        let p = &collect_pages(&final_doc).unwrap()[0];
+        let xobjs = p
+            .effective("Resources")
+            .map(|o| final_doc.resolve(o))
+            .and_then(|o| o.as_dict().and_then(|d| d.get("XObject")).map(|x| final_doc.resolve(x)))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap();
+        assert!(xobjs.contains_key("AFf0") && xobjs.contains_key("AFf1"), "keys: {:?}", xobjs.keys().collect::<Vec<_>>());
+        let content = String::from_utf8_lossy(&acroforge_ops::page_content_bytes(&final_doc, p)).into_owned();
+        let norm: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert!(norm.windows(3).any(|w| w == ["q", "2 0 0 2 0 0 cm", "Q"]), "content: {content}");
+        assert!(content.contains("/AFf0 Do") && content.contains("/AFf1 Do"), "content: {content}");
     }
 }

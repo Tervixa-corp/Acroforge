@@ -4,7 +4,7 @@
 //! Tervixa Forge (Tervixa.corp) · https://forge.tervixa.in
 
 fn main() {
-    let initial_file = std::env::args().nth(1).map(std::path::PathBuf::from);
+    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     if let Err(err) = acroforge_ui::run(initial_file) {
         if let Some(dir) = dirs::config_dir() {
             let log_dir = dir.join("TervixaForge").join("AcroForge");

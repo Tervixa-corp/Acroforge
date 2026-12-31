@@ -49,6 +49,40 @@ pub fn draw_annotations(
     canvas.pixmap
 }
 
+const MAX_SQUIGGLY_SEGS: usize = 4_096;
+
+fn is_standard_annot(subtype: &str) -> bool {
+    matches!(
+        subtype,
+        "Text"
+            | "Link"
+            | "FreeText"
+            | "Line"
+            | "Square"
+            | "Circle"
+            | "Polygon"
+            | "PolyLine"
+            | "Highlight"
+            | "Underline"
+            | "Squiggly"
+            | "StrikeOut"
+            | "Stamp"
+            | "Caret"
+            | "Ink"
+            | "Popup"
+            | "FileAttachment"
+            | "Sound"
+            | "Movie"
+            | "Widget"
+            | "Screen"
+            | "PrinterMark"
+            | "TrapNet"
+            | "Watermark"
+            | "3D"
+            | "Redact"
+    )
+}
+
 fn draw_one(
     doc: &Document,
     page: &PageInfo,
@@ -57,9 +91,18 @@ fn draw_one(
     base: &Matrix,
     scale: f64,
 ) -> Canvas {
+    let subtype = annot
+        .get("Subtype")
+        .and_then(|o| o.as_name())
+        .unwrap_or("")
+        .to_string();
     let flags = annot.get("F").and_then(|o| o.as_i64()).unwrap_or(0);
-    // Bit 1 = Invisible, bit 2 = Hidden (ISO 32000-1, Table 165).
-    if flags & 1 != 0 || flags & 2 != 0 {
+    // ISO 32000-1 Table 165: bit 1 = Invisible (non-standard types only),
+    // bit 2 = Hidden, bit 6 (32) = NoView.
+    let invisible = (flags & 1 != 0) && !is_standard_annot(&subtype);
+    let hidden = flags & 2 != 0;
+    let no_view = flags & 32 != 0;
+    if invisible || hidden || no_view {
         return canvas;
     }
 
@@ -67,11 +110,6 @@ fn draw_one(
         .get("Rect")
         .and_then(rect_of)
         .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-    let subtype = annot
-        .get("Subtype")
-        .and_then(|o| o.as_name())
-        .unwrap_or("")
-        .to_string();
 
     // 1. An appearance stream, when present, is the authoritative visual.
     if let Some(ap) = annot
@@ -79,7 +117,9 @@ fn draw_one(
         .map(|o| doc.resolve(o))
         .and_then(|o| o.as_dict().cloned())
     {
-        if let Some(stream) = appearance_stream(doc, &ap) {
+        let as_obj = annot.get("AS").map(|o| doc.resolve(o));
+        let state = as_obj.as_ref().and_then(|o| o.as_name());
+        if let Some(stream) = appearance_stream(doc, &ap, state) {
             return paint_form(doc, page, &stream, rect, canvas, base);
         }
     }
@@ -88,21 +128,29 @@ fn draw_one(
     let color = color_of(doc, annot.get("C"));
     let opacity = opacity_of(annot, &subtype);
     let color = color.with_alpha(color.a * opacity);
+    let bw = border_width(annot);
     let stylus = StrokeStyle {
-        width: (border_width(annot) * scale).max(0.4) as f32,
+        width: if bw > 0.0 {
+            (bw * scale).max(0.4) as f32
+        } else {
+            0.0
+        },
         ..StrokeStyle::default()
     };
 
     match subtype.as_str() {
         "Highlight" => {
             for quad in quads(annot) {
-                let p = bbox_path(quad, base);
+                let p = quad_path(quad, base);
                 canvas.fill(&p, color, false);
             }
         }
         "Underline" | "StrikeOut" | "Squiggly" => {
             for quad in quads(annot) {
                 let (x0, y0, x1, y1) = quad_bbox(quad);
+                if !x0.is_finite() || !x1.is_finite() || !y0.is_finite() || !y1.is_finite() {
+                    continue;
+                }
                 let height = (y1 - y0).abs().max(1.0);
                 let mut path = Path::new();
                 match subtype.as_str() {
@@ -120,70 +168,85 @@ fn draw_one(
                         path.line_to(bx, by);
                     }
                     _ => {
-                        // Squiggly: a zig-zag along the bottom edge.
-                        let step = (height * 0.35).max(0.5);
-                        let mut x = x0;
-                        let mut up = true;
-                        let (sx, sy) = to_device(x, y0, base);
-                        path.move_to(sx, sy);
-                        while x < x1 {
-                            x = (x + step).min(x1);
-                            let y = if up { y0 + step } else { y0 };
-                            let (px, py) = to_device(x, y, base);
-                            path.line_to(px, py);
-                            up = !up;
-                        }
+                        squiggly_path(&mut path, x0, y0, x1, height, base);
                     }
                 }
-                let mut styled = stylus.clone();
-                styled.width = (height * 0.12 * scale).max(0.6) as f32;
-                canvas.stroke(&path, color, &styled);
+                if !path.is_empty() {
+                    let mut styled = stylus.clone();
+                    styled.width = (height * 0.12 * scale).max(0.6) as f32;
+                    canvas.stroke(&path, color, &styled);
+                }
             }
         }
-        "Square" | "Circle" | "Polygon" => {
-            let path = if subtype == "Circle" {
-                ellipse_path(rect, base)
-            } else {
-                rect_path(rect, base)
-            };
-            canvas.stroke(&path, color, &stylus);
+        "Square" | "Circle" => {
+            if bw > 0.0 {
+                let path = if subtype == "Circle" {
+                    ellipse_path(rect, base)
+                } else {
+                    rect_path(rect, base)
+                };
+                canvas.stroke(&path, color, &stylus);
+            }
+        }
+        "Polygon" => {
+            if bw > 0.0 {
+                let verts = annot
+                    .get("Vertices")
+                    .map(|o| doc.resolve(o))
+                    .and_then(|o| {
+                        let arr = o.as_array()?;
+                        let v: Vec<f64> = arr.iter().filter_map(|item| item.as_f64()).collect();
+                        let pts: Vec<(f64, f64)> =
+                            v.chunks_exact(2).map(|pair| (pair[0], pair[1])).collect();
+                        (pts.len() >= 3).then_some(pts)
+                    });
+                let path = match verts {
+                    Some(pts) => polygon_path(&pts, base),
+                    None => rect_path(rect, base),
+                };
+                canvas.stroke(&path, color, &stylus);
+            }
         }
         "Line" => {
-            if let Some(points) = annot.get("L").and_then(|o| o.as_array()) {
-                if points.len() >= 4 {
-                    let v: Vec<f64> = points.iter().filter_map(|o| o.as_f64()).collect();
-                    if v.len() >= 4 {
-                        let mut path = Path::new();
-                        let (ax, ay) = to_device(v[0], v[1], base);
-                        let (bx, by) = to_device(v[2], v[3], base);
-                        path.move_to(ax, ay);
-                        path.line_to(bx, by);
-                        canvas.stroke(&path, color, &stylus);
+            if bw > 0.0 {
+                if let Some(points) = annot.get("L").and_then(|o| o.as_array()) {
+                    if points.len() >= 4 {
+                        let v: Vec<f64> = points.iter().filter_map(|o| o.as_f64()).collect();
+                        if v.len() >= 4 {
+                            let mut path = Path::new();
+                            let (ax, ay) = to_device(v[0], v[1], base);
+                            let (bx, by) = to_device(v[2], v[3], base);
+                            path.move_to(ax, ay);
+                            path.line_to(bx, by);
+                            canvas.stroke(&path, color, &stylus);
+                        }
                     }
                 }
             }
         }
         "Ink" => {
-            if let Some(strokes) = annot.get("InkList").and_then(|o| o.as_array()) {
-                for stroke in strokes {
-                    let Some(numbers) = stroke.as_array() else { continue };
-                    let v: Vec<f64> = numbers.iter().filter_map(|o| o.as_f64()).collect();
-                    if v.len() < 4 {
-                        continue;
-                    }
-                    let mut path = Path::new();
-                    for pair in v.chunks_exact(2) {
-                        let (px, py) = to_device(pair[0], pair[1], base);
-                        if path.is_empty() {
-                            path.move_to(px, py);
-                        } else {
-                            path.line_to(px, py);
+            if bw > 0.0 {
+                if let Some(strokes) = annot.get("InkList").and_then(|o| o.as_array()) {
+                    for stroke in strokes {
+                        let Some(numbers) = stroke.as_array() else { continue };
+                        let v: Vec<f64> = numbers.iter().filter_map(|o| o.as_f64()).collect();
+                        if v.len() < 4 {
+                            continue;
                         }
+                        let mut path = Path::new();
+                        for pair in v.chunks_exact(2) {
+                            let (px, py) = to_device(pair[0], pair[1], base);
+                            if path.is_empty() {
+                                path.move_to(px, py);
+                            } else {
+                                path.line_to(px, py);
+                            }
+                        }
+                        let mut styled = stylus.clone();
+                        styled.cap = tiny_skia::LineCap::Round;
+                        styled.join = tiny_skia::LineJoin::Round;
+                        canvas.stroke(&path, color, &styled);
                     }
-                    let mut styled = stylus.clone();
-                    styled.cap = tiny_skia::LineCap::Round;
-                    styled.join = tiny_skia::LineJoin::Round;
-                    canvas.stroke(&path, color, &styled);
                 }
             }
         }
@@ -194,7 +257,9 @@ fn draw_one(
             if size > 0.5 {
                 let p = rect_path(rect, base);
                 canvas.fill(&p, Color::rgb(1.0, 0.86, 0.32), false);
-                canvas.stroke(&p, Color::rgb(0.55, 0.42, 0.05), &stylus);
+                if bw > 0.0 {
+                    canvas.stroke(&p, Color::rgb(0.55, 0.42, 0.05), &stylus);
+                }
             }
         }
         _ => {}
@@ -203,13 +268,40 @@ fn draw_one(
     canvas
 }
 
+fn squiggly_path(path: &mut Path, x0: f64, y0: f64, x1: f64, height: f64, base: &Matrix) {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !height.is_finite() || x1 <= x0 {
+        return;
+    }
+    let step = (height * 0.35).max(0.5);
+    if !step.is_finite() || !(y0 + step).is_finite() {
+        return;
+    }
+    let mut x = x0;
+    let mut up = true;
+    let mut segs = 0usize;
+    let (sx, sy) = to_device(x, y0, base);
+    path.move_to(sx, sy);
+    while x < x1 && segs < MAX_SQUIGGLY_SEGS {
+        let next_x = (x + step).min(x1);
+        if !next_x.is_finite() || next_x <= x {
+            break;
+        }
+        x = next_x;
+        let y = if up { y0 + step } else { y0 };
+        let (px, py) = to_device(x, y, base);
+        path.line_to(px, py);
+        up = !up;
+        segs += 1;
+    }
+}
+
 /// Render an `/AP /N` form XObject into the page, mapped from `/BBox` to `/Rect`.
 fn paint_form(
     doc: &Document,
     page: &PageInfo,
     stream: &Stream,
     rect: [f64; 4],
-    canvas: Canvas,
+    mut canvas: Canvas,
     base: &Matrix,
 ) -> Canvas {
     let Ok(content) = decode_stream(stream) else {
@@ -220,22 +312,33 @@ fn paint_form(
         .get("BBox")
         .and_then(rect_of)
         .unwrap_or(rect);
-    let bw = bbox[2] - bbox[0];
-    let bh = bbox[3] - bbox[1];
-    if bw.abs() < 1e-6 || bh.abs() < 1e-6 {
+    let form_matrix = stream
+        .dict
+        .get("Matrix")
+        .and_then(matrix_of)
+        .unwrap_or_else(Matrix::identity);
+    let corners = [
+        form_matrix.apply(bbox[0], bbox[1]),
+        form_matrix.apply(bbox[2], bbox[1]),
+        form_matrix.apply(bbox[2], bbox[3]),
+        form_matrix.apply(bbox[0], bbox[3]),
+    ];
+    let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    if !bw.is_finite() || !bh.is_finite() || bw.abs() < 1e-6 || bh.abs() < 1e-6 {
         return canvas;
     }
     let sx = (rect[2] - rect[0]) / bw;
     let sy = (rect[3] - rect[1]) / bh;
 
-    let mut placement = Matrix::translate(-bbox[0], -bbox[1])
+    let placement = form_matrix
+        .then(&Matrix::translate(-min_x, -min_y))
         .then(&Matrix::scale(sx, sy))
         .then(&Matrix::translate(rect[0], rect[1]));
-
-    // The form may carry its own matrix, applied before the bbox mapping.
-    if let Some(matrix) = stream.dict.get("Matrix").and_then(matrix_of) {
-        placement = matrix.then(&placement);
-    }
 
     let total = placement.then(base);
     let resources = stream
@@ -244,23 +347,39 @@ fn paint_form(
         .map(|o| doc.resolve(o))
         .unwrap_or_else(|| page.resources.clone());
 
+    let saved_clip = canvas.clip_snapshot();
+    let clip_corners = [
+        (bbox[0], bbox[1]),
+        (bbox[2], bbox[1]),
+        (bbox[2], bbox[3]),
+        (bbox[0], bbox[3]),
+    ];
+    let clip_path = polygon_path(&clip_corners, &total);
+    canvas.intersect_clip(&clip_path, false);
+
     let mut interp = Interpreter::new(doc, canvas, resources, total, true);
     let _ = interp.run(&content);
-    interp.finish_canvas()
+    let mut canvas = interp.finish_canvas();
+    canvas.set_clip(saved_clip);
+    canvas
 }
 
-/// Pick the normal appearance, resolving the `/N` state dictionary.
-fn appearance_stream(doc: &Document, ap: &Dict) -> Option<Stream> {
+/// Pick the normal appearance, resolving the `/N` state dictionary via `/AS`.
+fn appearance_stream(doc: &Document, ap: &Dict, state: Option<&str>) -> Option<Stream> {
     let normal = ap.get("N").map(|o| doc.resolve(o))?;
     match normal {
         Object::Stream(s) => Some(s),
         Object::Dict(states) => {
-            // Prefer an "on" state; fall back to the first entry.
-            let pick = states
-                .iter()
-                .find(|(k, _)| k.as_str() != "Off")
-                .or_else(|| states.iter().next())
-                .map(|(_, v)| v.clone())?;
+            let pick = match state {
+                // /AS names the state to draw. A name missing from /N draws nothing.
+                Some(name) => states.get(name)?.clone(),
+                // Without /AS, keep the previous heuristic.
+                None => states
+                    .iter()
+                    .find(|(k, _)| k.as_str() != "Off")
+                    .or_else(|| states.iter().next())
+                    .map(|(_, v)| v.clone())?,
+            };
             match doc.resolve(&pick) {
                 Object::Stream(s) => Some(s),
                 _ => None,
@@ -284,9 +403,16 @@ fn rect_path(rect: [f64; 4], base: &Matrix) -> Path {
     polygon_path(&corners, base)
 }
 
-fn bbox_path(quad: [f64; 8], base: &Matrix) -> Path {
-    let (x0, y0, x1, y1) = quad_bbox(quad);
-    rect_path([x0, y0, x1, y1], base)
+fn quad_path(quad: [f64; 8], base: &Matrix) -> Path {
+    // PDF /QuadPoints order vertices as two opposite edges (p0-p1 and p2-p3);
+    // walk the perimeter as p0 -> p1 -> p3 -> p2.
+    let pts = [
+        (quad[0], quad[1]),
+        (quad[2], quad[3]),
+        (quad[6], quad[7]),
+        (quad[4], quad[5]),
+    ];
+    polygon_path(&pts, base)
 }
 
 fn ellipse_path(rect: [f64; 4], base: &Matrix) -> Path {
@@ -377,17 +503,19 @@ fn color_of(doc: &Document, c: Option<&Object>) -> Color {
     let Some(arr) = resolved.as_array() else {
         return Color::rgb(1.0, 0.86, 0.2);
     };
+    if arr.is_empty() {
+        return Color::rgb(0.0, 0.0, 0.0).with_alpha(0.0);
+    }
     let v: Vec<f32> = arr
         .iter()
         .filter_map(|o| o.as_f64())
         .map(|x| x.clamp(0.0, 1.0) as f32)
         .collect();
     match v.len() {
-        0 => Color::rgb(1.0, 0.86, 0.2),
         1 => Color::from_gray(v[0]),
         3 => Color::rgb(v[0], v[1], v[2]),
         4 => Color::from_cmyk(v[0], v[1], v[2], v[3]),
-        _ => Color::rgb(v[0], v[1], v[2]),
+        _ => Color::rgb(1.0, 0.86, 0.2),
     }
 }
 
@@ -500,5 +628,67 @@ mod tests {
         let d = quad_dict();
         assert!((opacity_of(&d, "Highlight") - 0.45).abs() < 1e-6);
         assert!((opacity_of(&d, "Square") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_and_invalid_color_arrays_are_safe() {
+        let doc = any_doc();
+        let empty = color_of(&doc, Some(&Object::Array(Vec::new())));
+        assert_eq!(empty.a, 0.0);
+        let two = color_of(&doc, Some(&Object::Array(vec![Object::Int(0), Object::Int(1)])));
+        assert_eq!(two.a, 1.0);
+    }
+
+    #[test]
+    fn squiggly_terminates_on_huge_coordinates() {
+        let mut path = Path::new();
+        let base = Matrix::identity();
+        squiggly_path(&mut path, 1e20, 0.0, 1e20 + 1e6, 1.0, &base);
+        assert!(path.segs.len() <= MAX_SQUIGGLY_SEGS + 2);
+    }
+
+    #[test]
+    fn appearance_stream_respects_as_state() {
+        let mut b = acroforge_cos::PdfBuilder::new();
+        let off = b.add(Object::Stream(Stream::new(Dict::new(), b"off".to_vec())));
+        let yes = b.add(Object::Stream(Stream::new(Dict::new(), b"yes".to_vec())));
+        let pages = b.add(Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(Vec::new())),
+            ("Count", Object::Int(0)),
+        ]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages)),
+        ]));
+        b.root = Some(root);
+        let doc = acroforge_cos::Document::from_bytes(b.finish().unwrap()).unwrap();
+        let mut states = Dict::new();
+        states.insert("Off".into(), Object::Ref(off));
+        states.insert("Yes".into(), Object::Ref(yes));
+        let mut ap = Dict::new();
+        ap.insert("N".into(), Object::Dict(states));
+
+        let picked_off = appearance_stream(&doc, &ap, Some("Off")).unwrap();
+        assert_eq!(picked_off.raw, b"off");
+        assert!(appearance_stream(&doc, &ap, Some("Missing")).is_none());
+        let picked_default = appearance_stream(&doc, &ap, None).unwrap();
+        assert_eq!(picked_default.raw, b"yes");
+    }
+
+    #[test]
+    fn quad_path_keeps_diagonal_perimeter() {
+        let q = [0.0, 0.0, 10.0, 10.0, 1.0, -1.0, 11.0, 9.0];
+        let p = quad_path(q, &Matrix::identity());
+        assert_eq!(
+            p.segs,
+            vec![
+                crate::geom::PathSeg::MoveTo(0.0, 0.0),
+                crate::geom::PathSeg::LineTo(10.0, 10.0),
+                crate::geom::PathSeg::LineTo(11.0, 9.0),
+                crate::geom::PathSeg::LineTo(1.0, -1.0),
+                crate::geom::PathSeg::Close,
+            ]
+        );
     }
 }

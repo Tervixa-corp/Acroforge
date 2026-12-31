@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "acroforge"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-ui",
  "anyhow",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "acroforge-cli"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-cos",
  "acroforge-doc",
@@ -43,11 +43,12 @@ dependencies = [
 
 [[package]]
 name = "acroforge-cos"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "aes",
  "cbc",
  "flate2",
+ "getrandom 0.2.17",
  "md-5",
  "sha2",
  "thiserror 2.0.21",
@@ -55,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "acroforge-doc"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-cos",
  "acroforge-ops",
@@ -74,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "acroforge-ops"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-cos",
  "acroforge-render",
@@ -82,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "acroforge-render"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-cos",
  "jpeg-decoder",
@@ -93,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "acroforge-ui"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "acroforge-cos",
  "acroforge-doc",

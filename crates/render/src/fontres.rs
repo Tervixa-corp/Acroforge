@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use acroforge_cos::object::{Dict, Object};
-use acroforge_cos::{decode_stream, Document};
+use acroforge_cos::{decode_stream, Document, Lexer, Token};
 
 use crate::font::{family_for_base_font, substitute_font, LoadedFont, SimpleEncoding};
 
@@ -62,6 +62,7 @@ pub fn load_font(doc: &Document, font_dict: &Dict) -> FontHandle {
 
     if subtype == "Type0" {
         loaded.two_byte = true;
+        loaded.cid_to_gid = None;
         let descendants = get(doc, font_dict, "DescendantFonts")
             .and_then(|o| o.as_array().map(|a| a.to_vec()))
             .unwrap_or_default();
@@ -88,6 +89,13 @@ pub fn load_font(doc: &Document, font_dict: &Dict) -> FontHandle {
                     bold = descriptor_flags(desc).0;
                     italic = descriptor_flags(desc).1;
                 }
+                // /DW: default width for CIDs absent from /W.
+                if let Some(dw) = get(doc, cid_dict, "DW").and_then(|o| o.as_f64()) {
+                    if dw.is_finite() {
+                        loaded.default_width = dw;
+                        loaded.cid_default_width = Some(dw);
+                    }
+                }
                 // /W: [c [w1 w2 ...] first last w]
                 if let Some(w) = get(doc, cid_dict, "W").and_then(|o| o.as_array().map(|a| a.to_vec())) {
                     let mut i = 0;
@@ -99,16 +107,24 @@ pub fn load_font(doc: &Document, font_dict: &Dict) -> FontHandle {
                         }
                         let next = doc.resolve(&w[i]);
                         if let Some(list) = next.as_array() {
-                            for (k, item) in list.iter().enumerate() {
-                                let wid = doc.resolve(item).as_f64().unwrap_or(loaded.default_width);
-                                loaded.widths.insert(
-                                    (first + k as i64).clamp(0, 65535) as u16,
-                                    wid,
-                                );
+                            if (0..=65535).contains(&first) {
+                                for (k, item) in list.iter().enumerate() {
+                                    let Some(code) = first
+                                        .checked_add(k as i64)
+                                        .filter(|c| (0..=65535).contains(c))
+                                    else {
+                                        break;
+                                    };
+                                    let wid = doc.resolve(item).as_f64().unwrap_or(loaded.default_width);
+                                    loaded.widths.insert(code as u16, wid);
+                                }
                             }
                             i += 1;
                         } else {
-                            let last = next.as_i64().unwrap_or(first);
+                            let Some(last) = next.as_i64() else {
+                                i += 2;
+                                continue;
+                            };
                             i += 1;
                             let wid = w
                                 .get(i)
@@ -116,16 +132,30 @@ pub fn load_font(doc: &Document, font_dict: &Dict) -> FontHandle {
                                 .and_then(|o| o.as_f64())
                                 .unwrap_or(loaded.default_width);
                             i += 1;
-                            for c in first..=last.min(65535) {
-                                loaded.widths.insert(c as u16, wid);
+                            if (0..=65535).contains(&first)
+                                && (0..=65535).contains(&last)
+                                && first <= last
+                            {
+                                for c in first..=last {
+                                    loaded.widths.insert(c as u16, wid);
+                                }
                             }
                         }
                     }
                 }
+                // /CIDToGIDMap: /Identity maps CIDs 1:1; a stream gives big-endian u16 GIDs.
+                loaded.cid_to_gid = match get(doc, cid_dict, "CIDToGIDMap") {
+                    Some(Object::Name(n)) if n.as_str() == "Identity" => None,
+                    Some(Object::Stream(s)) => decode_stream(&s).ok().map(|bytes| {
+                        bytes
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                            .collect()
+                    }),
+                    _ => None,
+                };
             }
         }
-        // Identity-H: two-byte codes are CIDs and map 1:1 to glyph indices.
-        loaded.cid_to_gid = None;
         loaded.encoding = SimpleEncoding::Builtin;
     } else {
         loaded.encoding = match get(doc, font_dict, "Encoding") {
@@ -256,73 +286,180 @@ fn embedded_program(doc: &Document, desc: &Dict) -> Option<Vec<u8>> {
     None
 }
 
+const MAX_CMAP_ITERATIONS: usize = 131_072;
+const MAX_CMAP_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+enum CMapToken {
+    Word(String),
+    Hex(Vec<u8>),
+    ArrayOpen,
+    ArrayClose,
+}
+
+fn lex_cmap(data: &[u8]) -> Vec<CMapToken> {
+    let mut lex = Lexer::new(data);
+    let mut out = Vec::new();
+    let mut errors = 0usize;
+    loop {
+        lex.skip_whitespace();
+        let Some(b) = lex.peek_byte() else { break };
+        let is_hex = b == b'<' && lex.peek_at(1) != Some(b'<');
+        let prev = lex.pos;
+        match lex.next_token() {
+            Ok(Token::Eof) => break,
+            Ok(Token::Keyword(k)) => out.push(CMapToken::Word(k)),
+            Ok(Token::Str(bytes)) if is_hex => out.push(CMapToken::Hex(bytes)),
+            Ok(Token::ArrayOpen) => out.push(CMapToken::ArrayOpen),
+            Ok(Token::ArrayClose) => out.push(CMapToken::ArrayClose),
+            Ok(_) => {}
+            Err(_) => {
+                errors += 1;
+                if errors > 64 {
+                    break;
+                }
+                if lex.pos == prev {
+                    lex.pos += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Parse the `bfchar`/`bfrange` sections of a ToUnicode CMap.
 pub fn parse_tounicode(data: &[u8]) -> HashMap<u16, String> {
     let mut map = HashMap::new();
-    let text = String::from_utf8_lossy(data);
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let tokens = lex_cmap(data);
     let mut i = 0usize;
+    let mut total_iters = 0usize;
+    let mut total_bytes = 0usize;
 
-    while i < tokens.len() {
-        match tokens[i] {
-            "beginbfchar" => {
+    while i < tokens.len() && total_iters < MAX_CMAP_ITERATIONS && total_bytes < MAX_CMAP_OUTPUT_BYTES {
+        match &tokens[i] {
+            CMapToken::Word(w) if w == "beginbfchar" => {
                 i += 1;
-                while i + 1 < tokens.len() && tokens[i] != "endbfchar" {
-                    if let (Some(src), Some(dst)) = (hex_bytes(tokens[i]), hex_bytes(tokens[i + 1])) {
-                        map.insert(code_of(&src), utf16_be(&dst));
+                while i + 1 < tokens.len()
+                    && total_iters < MAX_CMAP_ITERATIONS
+                    && total_bytes < MAX_CMAP_OUTPUT_BYTES
+                {
+                    if matches!(&tokens[i], CMapToken::Word(w) if w == "endbfchar") {
+                        i += 1;
+                        break;
                     }
-                    i += 2;
+                    if let (CMapToken::Hex(src), CMapToken::Hex(dst)) = (&tokens[i], &tokens[i + 1]) {
+                        let s = utf16_be(dst);
+                        if total_bytes.saturating_add(s.len()) > MAX_CMAP_OUTPUT_BYTES {
+                            total_bytes = MAX_CMAP_OUTPUT_BYTES;
+                            break;
+                        }
+                        total_bytes += s.len();
+                        total_iters += 1;
+                        map.insert(code_of(src), s);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-            "beginbfrange" => {
+            CMapToken::Word(w) if w == "beginbfrange" => {
                 i += 1;
-                while i + 2 < tokens.len() && tokens[i] != "endbfrange" {
-                    let (Some(lo), Some(hi)) = (hex_bytes(tokens[i]), hex_bytes(tokens[i + 1])) else {
+                while i + 2 < tokens.len()
+                    && total_iters < MAX_CMAP_ITERATIONS
+                    && total_bytes < MAX_CMAP_OUTPUT_BYTES
+                {
+                    if matches!(&tokens[i], CMapToken::Word(w) if w == "endbfrange") {
+                        i += 1;
+                        break;
+                    }
+                    let (CMapToken::Hex(lo), CMapToken::Hex(hi)) = (&tokens[i], &tokens[i + 1]) else {
                         i += 1;
                         continue;
                     };
-                    let (start, end) = (code_of(&lo), code_of(&hi));
+                    let (start, end) = (code_of(lo), code_of(hi));
                     i += 2;
                     if i >= tokens.len() {
                         break;
                     }
-                    if tokens[i].starts_with('[') {
-                        // One destination per code, in sequence.
-                        let mut code = start;
-                        let mut j = i;
-                        while j < tokens.len() && !tokens[j].contains(']') {
-                            if let Some(dst) = hex_bytes(tokens[j]) {
-                                map.insert(code, utf16_be(&dst));
-                                code = code.wrapping_add(1);
+                    match &tokens[i] {
+                        CMapToken::ArrayOpen => {
+                            i += 1;
+                            let mut code = start;
+                            while i < tokens.len()
+                                && total_iters < MAX_CMAP_ITERATIONS
+                                && total_bytes < MAX_CMAP_OUTPUT_BYTES
+                            {
+                                match &tokens[i] {
+                                    CMapToken::ArrayClose => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    CMapToken::Hex(dst) => {
+                                        if code <= end {
+                                            let s = utf16_be(dst);
+                                            if total_bytes.saturating_add(s.len())
+                                                > MAX_CMAP_OUTPUT_BYTES
+                                            {
+                                                total_bytes = MAX_CMAP_OUTPUT_BYTES;
+                                                break;
+                                            }
+                                            total_bytes += s.len();
+                                            total_iters += 1;
+                                            map.insert(code, s);
+                                            i += 1;
+                                            if code == u16::MAX || code == end {
+                                                // Skip any trailing entries up to `]`.
+                                                while i < tokens.len() {
+                                                    if matches!(&tokens[i], CMapToken::ArrayClose) {
+                                                        i += 1;
+                                                        break;
+                                                    }
+                                                    i += 1;
+                                                }
+                                                break;
+                                            }
+                                            code += 1;
+                                        } else {
+                                            i += 1;
+                                        }
+                                    }
+                                    _ => i += 1,
+                                }
                             }
-                            j += 1;
                         }
-                        if j < tokens.len() {
-                            if let Some(dst) = hex_bytes(tokens[j]) {
-                                map.insert(code, utf16_be(&dst));
-                            }
-                        }
-                        i = j + 1;
-                    } else {
-                        if let Some(dst) = hex_bytes(tokens[i]) {
-                            let base = utf16_units(&dst);
-                            if !base.is_empty() {
+                        CMapToken::Hex(dst) => {
+                            let mut units = utf16_units(dst);
+                            if !units.is_empty() && start <= end {
+                                let last = units.len() - 1;
+                                let base_last = units[last];
                                 let mut code = start;
                                 let mut k = 0u16;
                                 while code <= end {
-                                    let mut units = base.clone();
-                                    let last = units.len() - 1;
-                                    units[last] = units[last].wrapping_add(k);
-                                    map.insert(code, utf16_text(&units));
+                                    if total_iters >= MAX_CMAP_ITERATIONS
+                                        || units.len()
+                                            > MAX_CMAP_OUTPUT_BYTES.saturating_sub(total_bytes)
+                                    {
+                                        total_bytes = MAX_CMAP_OUTPUT_BYTES;
+                                        break;
+                                    }
+                                    units[last] = base_last.wrapping_add(k);
+                                    let s = utf16_text(&units);
+                                    if total_bytes.saturating_add(s.len()) > MAX_CMAP_OUTPUT_BYTES {
+                                        total_bytes = MAX_CMAP_OUTPUT_BYTES;
+                                        break;
+                                    }
+                                    total_bytes += s.len();
+                                    total_iters += 1;
+                                    map.insert(code, s);
                                     k = k.wrapping_add(1);
                                     if code == u16::MAX {
                                         break;
                                     }
-                                    code = code.wrapping_add(1);
+                                    code += 1;
                                 }
                             }
+                            i += 1;
                         }
-                        i += 1;
+                        _ => i += 1,
                     }
                 }
             }
@@ -330,27 +467,6 @@ pub fn parse_tounicode(data: &[u8]) -> HashMap<u16, String> {
         }
     }
     map
-}
-
-/// Decode a `<...>` hex token into its raw bytes.
-fn hex_bytes(tok: &str) -> Option<Vec<u8>> {
-    let t = tok.trim_matches(|c| c == '<' || c == '>' || c == '[' || c == ']');
-    if t.is_empty() || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut hi: Option<u8> = None;
-    for ch in t.chars() {
-        let v = ch.to_digit(16)? as u8;
-        match hi.take() {
-            None => hi = Some(v),
-            Some(h) => out.push((h << 4) | v),
-        }
-    }
-    if let Some(h) = hi {
-        out.push(h << 4);
-    }
-    Some(out)
 }
 
 /// A source-code token: one byte is a simple-font code, two are a CID.
@@ -432,5 +548,75 @@ mod tests {
     fn surrogate_pairs_combine() {
         let s = utf16_text(&[0xD83D, 0xDE00]);
         assert_eq!(s, "😀");
+    }
+
+    #[test]
+    fn parses_packed_cmap_tokens_and_comments() {
+        let cmap = b"1 beginbfchar <0001><0041> % comment <0009><005A>\nendbfchar\n\
+            1 beginbfrange <0020><0021>[<0061><0062>] endbfrange";
+        let map = parse_tounicode(cmap);
+        assert_eq!(map.get(&1).map(|s| s.as_str()), Some("A"));
+        assert!(!map.contains_key(&9));
+        assert_eq!(map.get(&0x20).map(|s| s.as_str()), Some("a"));
+        assert_eq!(map.get(&0x21).map(|s| s.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn bounds_large_bfrange_expansion() {
+        let mut cmap = Vec::from(&b"1 beginbfrange <0000> <FFFF> <"[..]);
+        for _ in 0..1024 {
+            cmap.extend_from_slice(b"0041");
+        }
+        cmap.extend_from_slice(b"> endbfrange");
+        let map = parse_tounicode(&cmap);
+        let total: usize = map.values().map(|s| s.len()).sum();
+        assert!(total <= MAX_CMAP_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn cid_dw_cid_to_gid_and_negative_w_bounds() {
+        let mut b = acroforge_cos::PdfBuilder::new();
+        let c2g = b.add(Object::Stream(acroforge_cos::Stream::new(
+            Dict::new(),
+            vec![0, 0, 0, 42],
+        )));
+        let cid = b.add(Object::dict([
+            ("Type", Object::name("Font")),
+            ("Subtype", Object::name("CIDFontType2")),
+            ("DW", Object::Int(1000)),
+            (
+                "W",
+                Object::Array(vec![
+                    Object::Int(i64::MIN),
+                    Object::Int(0),
+                    Object::Int(500),
+                    Object::Int(1),
+                    Object::Array(vec![Object::Int(750)]),
+                ]),
+            ),
+            ("CIDToGIDMap", Object::Ref(c2g)),
+        ]));
+        let font = b.add(Object::dict([
+            ("Type", Object::name("Font")),
+            ("Subtype", Object::name("Type0")),
+            ("BaseFont", Object::name("TestCID")),
+            ("DescendantFonts", Object::Array(vec![Object::Ref(cid)])),
+        ]));
+        let pages = b.add(Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(Vec::new())),
+            ("Count", Object::Int(0)),
+        ]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages)),
+        ]));
+        b.root = Some(root);
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let dict = doc.get_ref(font).unwrap().as_dict().unwrap().clone();
+        let handle = load_font(&doc, &dict);
+        assert_eq!(handle.font.advance(1), 750.0);
+        assert_eq!(handle.font.advance(2), 1000.0);
+        assert_eq!(handle.font.cid_to_gid.as_deref(), Some(&[0u16, 42u16][..]));
     }
 }

@@ -74,7 +74,7 @@ ONE brand accent across the entire app.
 | Slint Token | Role & Usage | Dark Hex | Light Hex | Contrast Verified |
 |---|---|---|---|---|
 | `accent` | Primary filled button, brand mark fill, active toggle fill | `#2E6BFF` | `#1757F4` | White on Dark: **4.50:1** · White on Light: **5.67:1** |
-| `accent-hover` | Primary button hover | `#407BFF` | `#1247CC` | — |
+| `accent-hover` | Primary button hover | `#2563EB` | `#1247CC` | White on Dark: **5.17:1** · Light darker than `#1757F4` |
 | `accent-pressed` | Primary button pressed | `#2258D9` | `#0E38A3` | — |
 | `accent-focus` | Focus ring, active thumbnail border, active tool stroke | `#4D8DFF` | `#1757F4` | — |
 | `accent-text` | Links, active tab/nav label, eyebrow tag, mono readout accent | `#6EA3FF` | `#1449CC` | Dark on `#202024`: **6.45:1** · Light on `#FFFFFF`: **7.36:1** |
@@ -114,7 +114,7 @@ ONE brand accent across the entire app.
 | `warning-soft` | `#2E2410` | `#FDF3E1` | — |
 | `warning-text` | `#FCD34D` | `#92400E` | Dark: **10.58:1** · Light: **6.44:1** |
 | `danger` | `#DC2626` | `#DC2626` | White on `#DC2626`: **4.83:1** |
-| `danger-hover` | `#EF4444` | `#B91C1C` | — |
+| `danger-hover` | `#C81E1E` | `#B91C1C` | White on Dark: **5.74:1** · White on Light: **6.47:1** |
 | `danger-pressed` | `#B91C1C` | `#991B1B` | — |
 | `danger-soft` | `#33191B` | `#FEECEC` | — |
 | `danger-text` | `#FCA5A5` | `#B91C1C` | Dark: **8.54:1** · Light: **5.68:1** |
@@ -173,7 +173,7 @@ export global Theme {
 
     // Single calm Tervixa cobalt accent
     out property <color> accent: dark-mode ? #2e6bff : #1757f4;
-    out property <color> accent-hover: dark-mode ? #407bff : #1247cc;
+    out property <color> accent-hover: dark-mode ? #2563eb : #1247cc;
     out property <color> accent-pressed: dark-mode ? #2258d9 : #0e38a3;
     out property <color> accent-focus: dark-mode ? #4d8dff : #1757f4;
     out property <color> accent-text: dark-mode ? #6ea3ff : #1449cc;
@@ -196,7 +196,7 @@ export global Theme {
     out property <color> warning-soft: dark-mode ? #2e2410 : #fdf3e1;
     out property <color> warning-text: dark-mode ? #fcd34d : #92400e;
     out property <color> danger: #dc2626;
-    out property <color> danger-hover: dark-mode ? #ef4444 : #b91c1c;
+    out property <color> danger-hover: dark-mode ? #c81e1e : #b91c1c;
     out property <color> danger-pressed: dark-mode ? #b91c1c : #991b1b;
     out property <color> danger-soft: dark-mode ? #33191b : #feecec;
     out property <color> danger-text: dark-mode ? #fca5a5 : #b91c1c;
@@ -600,7 +600,7 @@ Replace raw Fluent `LineEdit`, `ComboBox`, `CheckBox`, and default scrollbars wi
 |           |       C:\...\ann3.pdf                                                 |           |
 |           +-----------------------------------------------------------------------+           |
 |                                                                                               |
-|                    AcroForge v0.1 · Tervixa Forge · tervixa.in · Rust + Slint                 |
+|                    AcroForge v2.0.0 · Tervixa Forge · tervixa.in · Rust + Slint               |
 |  +-----------------------------------------------------------------------------------------+  |  Bottom Status Capsule (h=30, r=15)
 |  | No document open                                                   Ready   Tervixa Forge|  |
 |  +-----------------------------------------------------------------------------------------+  |

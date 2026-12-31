@@ -9,16 +9,17 @@
 //! - HTML Compare Report export & deep COS Inspector summary
 //! - Optional local offline Tesseract OCR bridge
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
 use acroforge_cos::{
-    decode_text_string, encode_text_string, Dict, Document, Error, IncrementalWriter, Object, Ref,
+    decode_stream, decode_text_string, encode_text_string, Dict, Document, Error, Object, Ref,
     Result, Stream,
 };
 use acroforge_ops::{
-    add_printer_marks, collect_pages, display_to_user, extract_pages, next_obj_num,
-    page_content_bytes, pdf_escape_ascii, PrinterMarksOptions,
+    add_printer_marks, collect_pages, display_to_user, extract_pages, page_content_bytes,
+    pdf_escape_ascii, PageNode, PrinterMarksOptions,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -28,135 +29,818 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::advanced::{convert_to_grayscale, CompareReport};
-use crate::annotate::{add_mark, add_note, add_shape, AnnotStyle, Mark};
+use crate::advanced::{convert_to_grayscale, CompareReport, SignatureInfo, SignatureStatus};
+use crate::annotate::{add_mark, add_note, add_shape, encode_winansi_pdf_literal, AnnotStyle, Mark};
 use crate::export_extra::xml_escape;
 use crate::forms::read_fields;
 use crate::metadata::now_pdf_date;
 
 // ---------------------------------------------------------------------------
-// Content-stream text stripping & replacement (TRUE redaction + Edit Text)
+// Byte-preserving PDF content-stream lexer (shared with `advanced.rs`)
 // ---------------------------------------------------------------------------
 
-/// Replace `old` with `new` inside decoded PDF literal strings `(...)` within a content stream.
-/// Handles PDF backslash escapes (`\\`, `\(`, `\)`, `\n`, `\r`, `\t`) and octal escapes cleanly.
-pub fn replace_in_content_stream(raw: &[u8], old: &str, new: &str, case_sensitive: bool) -> (Vec<u8>, usize) {
-    if old.is_empty() {
-        return (raw.to_vec(), 0);
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    let mut count = 0usize;
-    let mut i = 0usize;
-    let mut in_comment = false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContentTokenKind {
+    LiteralStr,
+    HexStr,
+    Name,
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    InlineImage,
+    Word,
+}
 
-    while i < raw.len() {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContentToken {
+    pub kind: ContentTokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[inline]
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+#[inline]
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+/// Tokenize a PDF content stream into exact byte spans while preserving comments,
+/// whitespace, strings, and binary inline-image (`BI ... ID ... EI`) payloads.
+pub(crate) fn lex_content_stream(raw: &[u8]) -> Vec<ContentToken> {
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let n = raw.len();
+    let mut bracket_depth = 0usize;
+    let mut dict_depth = 0usize;
+
+    while i < n {
         let b = raw[i];
-        if in_comment {
-            out.push(b);
-            if b == b'\n' || b == b'\r' {
-                in_comment = false;
-            }
+        if is_pdf_ws(b) {
             i += 1;
             continue;
         }
         if b == b'%' {
-            in_comment = true;
-            out.push(b);
-            i += 1;
+            while i < n && raw[i] != b'\n' && raw[i] != b'\r' {
+                i += 1;
+            }
             continue;
         }
         if b == b'(' {
-            // Read balanced PDF literal string with escape handling.
+            let start = i;
+            i += 1;
             let mut depth = 1usize;
-            let mut j = i + 1;
-            let mut decoded = String::new();
-            while j < raw.len() && depth > 0 {
-                let c = raw[j];
-                if c == b'\\' && j + 1 < raw.len() {
-                    let nx = raw[j + 1];
-                    match nx {
-                        b'n' => { decoded.push('\n'); j += 2; }
-                        b'r' => { decoded.push('\r'); j += 2; }
-                        b't' => { decoded.push('\t'); j += 2; }
-                        b'b' => { decoded.push('\x08'); j += 2; }
-                        b'f' => { decoded.push('\x0C'); j += 2; }
-                        b'(' | b')' | b'\\' => { decoded.push(nx as char); j += 2; }
-                        b'\r' | b'\n' => {
-                            j += 2;
-                            if nx == b'\r' && j < raw.len() && raw[j] == b'\n' { j += 1; }
-                        }
-                        b'0'..=b'7' => {
-                            let mut val = (nx - b'0') as u8;
-                            let mut step = 2;
-                            if j + step < raw.len() && matches!(raw[j + step], b'0'..=b'7') {
-                                val = val.wrapping_mul(8).wrapping_add(raw[j + step] - b'0');
-                                step += 1;
-                            }
-                            if j + step < raw.len() && matches!(raw[j + step], b'0'..=b'7') {
-                                val = val.wrapping_mul(8).wrapping_add(raw[j + step] - b'0');
-                                step += 1;
-                            }
-                            decoded.push(val as char);
-                            j += step;
-                        }
-                        _ => { decoded.push(nx as char); j += 2; }
-                    }
+            while i < n && depth > 0 {
+                if raw[i] == b'\\' && i + 1 < n {
+                    i += 2;
                     continue;
                 }
-                if c == b'(' {
+                if raw[i] == b'(' {
                     depth += 1;
-                    decoded.push('(');
-                } else if c == b')' {
+                } else if raw[i] == b')' {
                     depth -= 1;
-                    if depth > 0 {
-                        decoded.push(')');
-                    }
-                } else {
-                    decoded.push(c as char);
                 }
-                j += 1;
+                i += 1;
             }
-
-            let (replaced, hits) = replace_str(&decoded, old, new, case_sensitive);
-            if hits > 0 {
-                count += hits;
-                out.push(b'(');
-                out.extend_from_slice(pdf_escape_ascii(&replaced).as_bytes());
-                out.push(b')');
-            } else {
-                out.extend_from_slice(&raw[i..j]);
-            }
-            i = j;
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::LiteralStr,
+                start,
+                end: i,
+            });
             continue;
         }
-        out.push(b);
-        i += 1;
+        if b == b'<' {
+            if i + 1 < n && raw[i + 1] == b'<' {
+                dict_depth += 1;
+                tokens.push(ContentToken {
+                    kind: ContentTokenKind::DictStart,
+                    start: i,
+                    end: i + 2,
+                });
+                i += 2;
+                continue;
+            }
+            let start = i;
+            i += 1;
+            while i < n && raw[i] != b'>' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::HexStr,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if b == b'>' && i + 1 < n && raw[i + 1] == b'>' {
+            dict_depth = dict_depth.saturating_sub(1);
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::DictEnd,
+                start: i,
+                end: i + 2,
+            });
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::ArrayStart,
+                start: i,
+                end: i + 1,
+            });
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::ArrayEnd,
+                start: i,
+                end: i + 1,
+            });
+            i += 1;
+            continue;
+        }
+        if b == b'/' {
+            let start = i;
+            i += 1;
+            while i < n && !is_pdf_ws(raw[i]) && !is_pdf_delim(raw[i]) {
+                i += 1;
+            }
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::Name,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if is_pdf_delim(b) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && !is_pdf_ws(raw[i]) && !is_pdf_delim(raw[i]) {
+            i += 1;
+        }
+        let word = &raw[start..i];
+        if word == b"BI" && bracket_depth == 0 && dict_depth == 0 {
+            let end = skip_inline_image(raw, i);
+            tokens.push(ContentToken {
+                kind: ContentTokenKind::InlineImage,
+                start,
+                end,
+            });
+            i = end;
+            continue;
+        }
+        tokens.push(ContentToken {
+            kind: ContentTokenKind::Word,
+            start,
+            end: i,
+        });
     }
-
-    (out, count)
+    tokens
 }
 
-fn replace_str(haystack: &str, needle: &str, repl: &str, case_sensitive: bool) -> (String, usize) {
-    if case_sensitive {
-        let hits = haystack.matches(needle).count();
-        if hits == 0 {
-            return (haystack.to_string(), 0);
+/// Skip an inline image dictionary and binary payload after `BI`, returning the
+/// byte offset right after the terminating `EI` operator (or EOF if malformed).
+fn skip_inline_image(raw: &[u8], after_bi: usize) -> usize {
+    let n = raw.len();
+    let mut i = after_bi;
+    let mut data_start = None;
+    while i < n {
+        if is_pdf_ws(raw[i]) {
+            i += 1;
+            continue;
         }
-        return (haystack.replace(needle, repl), hits);
+        if raw[i] == b'%' {
+            while i < n && raw[i] != b'\n' && raw[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if raw[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if raw[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if raw[i] == b'(' {
+                    depth += 1;
+                } else if raw[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if raw[i] == b'<' {
+            if i + 1 < n && raw[i + 1] == b'<' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            while i < n && raw[i] != b'>' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        if raw[i] == b'/' || raw[i] == b'[' || raw[i] == b']' || raw[i] == b'>' {
+            i += 1;
+            if raw[i - 1] == b'/' {
+                while i < n && !is_pdf_ws(raw[i]) && !is_pdf_delim(raw[i]) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let s = i;
+        while i < n && !is_pdf_ws(raw[i]) && !is_pdf_delim(raw[i]) {
+            i += 1;
+        }
+        if &raw[s..i] == b"ID" {
+            // Per ISO 32000-1 §8.9.7, a single white-space byte follows `ID`
+            // (or CRLF when line-oriented).
+            if i + 1 < n && raw[i] == b'\r' && raw[i + 1] == b'\n' {
+                data_start = Some(i + 2);
+            } else if i < n && is_pdf_ws(raw[i]) {
+                data_start = Some(i + 1);
+            } else {
+                data_start = Some(i);
+            }
+            break;
+        }
     }
-    let ranges = crate::search::find_all(haystack, needle, false);
-    if ranges.is_empty() {
-        return (haystack.to_string(), 0);
+    let Some(mut p) = data_start else {
+        return n;
+    };
+    while p + 1 < n {
+        if raw[p] == b'E' && raw[p + 1] == b'I' {
+            let prev_ok = p > 0 && is_pdf_ws(raw[p - 1]);
+            let next_ok = p + 2 >= n || is_pdf_ws(raw[p + 2]) || is_pdf_delim(raw[p + 2]);
+            if prev_ok && next_ok && looks_like_post_ei(&raw[p + 2..]) {
+                return p + 2;
+            }
+        }
+        p += 1;
     }
-    let mut out = String::with_capacity(haystack.len());
-    let mut last = 0usize;
-    for (s, e) in &ranges {
-        out.push_str(&haystack[last..*s]);
-        out.push_str(repl);
-        last = *e;
+    n
+}
+
+fn looks_like_post_ei(tail: &[u8]) -> bool {
+    let mut i = 0usize;
+    let limit = tail.len().min(64);
+    while i < limit && is_pdf_ws(tail[i]) {
+        i += 1;
     }
-    out.push_str(&haystack[last..]);
-    (out, ranges.len())
+    if i >= tail.len() {
+        return true;
+    }
+    let mut printable = 0usize;
+    let mut checked = 0usize;
+    while i < limit {
+        let b = tail[i];
+        checked += 1;
+        if b.is_ascii_graphic() || is_pdf_ws(b) {
+            printable += 1;
+        }
+        i += 1;
+    }
+    checked == 0 || printable * 10 >= checked * 9
+}
+
+// ---------------------------------------------------------------------------
+// Content-stream text stripping & replacement (TRUE redaction + Edit Text)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DecodedUnit {
+    ch: char,
+    tok_idx: usize,
+    raw_start: usize,
+    raw_end: usize,
+}
+
+#[derive(Clone)]
+struct EncodedSpan {
+    tok: ContentToken,
+    is_hex: bool,
+    is_utf16: bool,
+}
+
+fn decode_literal_units(raw: &[u8], tok: ContentToken, tok_idx: usize) -> Vec<DecodedUnit> {
+    let mut units = Vec::new();
+    let end = tok.end.saturating_sub(if tok.end > tok.start && raw[tok.end - 1] == b')' { 1 } else { 0 });
+    let mut j = tok.start + 1;
+    while j < end {
+        let u_start = j;
+        let c = raw[j];
+        if c == b'\\' && j + 1 < end {
+            let nx = raw[j + 1];
+            match nx {
+                b'n' => { units.push(DecodedUnit { ch: '\n', tok_idx, raw_start: u_start, raw_end: j + 2 }); j += 2; }
+                b'r' => { units.push(DecodedUnit { ch: '\r', tok_idx, raw_start: u_start, raw_end: j + 2 }); j += 2; }
+                b't' => { units.push(DecodedUnit { ch: '\t', tok_idx, raw_start: u_start, raw_end: j + 2 }); j += 2; }
+                b'b' => { units.push(DecodedUnit { ch: '\x08', tok_idx, raw_start: u_start, raw_end: j + 2 }); j += 2; }
+                b'f' => { units.push(DecodedUnit { ch: '\x0C', tok_idx, raw_start: u_start, raw_end: j + 2 }); j += 2; }
+                b'(' | b')' | b'\\' => {
+                    units.push(DecodedUnit { ch: nx as char, tok_idx, raw_start: u_start, raw_end: j + 2 });
+                    j += 2;
+                }
+                b'\r' | b'\n' => {
+                    j += 2;
+                    if nx == b'\r' && j < end && raw[j] == b'\n' {
+                        j += 1;
+                    }
+                }
+                b'0'..=b'7' => {
+                    let mut val = nx - b'0';
+                    let mut step = 2;
+                    if j + step < end && matches!(raw[j + step], b'0'..=b'7') {
+                        val = val.wrapping_mul(8).wrapping_add(raw[j + step] - b'0');
+                        step += 1;
+                    }
+                    if j + step < end && matches!(raw[j + step], b'0'..=b'7') {
+                        val = val.wrapping_mul(8).wrapping_add(raw[j + step] - b'0');
+                        step += 1;
+                    }
+                    units.push(DecodedUnit {
+                        ch: decode_text_string(&[val]).chars().next().unwrap_or(val as char),
+                        tok_idx,
+                        raw_start: u_start,
+                        raw_end: j + step,
+                    });
+                    j += step;
+                }
+                _ => {
+                    units.push(DecodedUnit { ch: nx as char, tok_idx, raw_start: u_start, raw_end: j + 2 });
+                    j += 2;
+                }
+            }
+            continue;
+        }
+        units.push(DecodedUnit {
+            ch: decode_text_string(&[c]).chars().next().unwrap_or(c as char),
+            tok_idx,
+            raw_start: u_start,
+            raw_end: j + 1,
+        });
+        j += 1;
+    }
+    units
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(10 + b - b'a'),
+        b'A'..=b'F' => Some(10 + b - b'A'),
+        _ => None,
+    }
+}
+
+fn decode_hex_units(
+    raw: &[u8],
+    tok: ContentToken,
+    tok_idx: usize,
+    tounicode: Option<&HashMap<Vec<u8>, String>>,
+) -> (Vec<DecodedUnit>, bool) {
+    let end = tok.end.saturating_sub(if tok.end > tok.start && raw[tok.end - 1] == b'>' { 1 } else { 0 });
+    let mut nibbles: Vec<(u8, usize)> = Vec::new();
+    let mut j = tok.start + 1;
+    while j < end {
+        if let Some(v) = hex_nibble(raw[j]) {
+            nibbles.push((v, j));
+        }
+        j += 1;
+    }
+    let mut bytes_with_spans: Vec<(u8, usize, usize)> = Vec::new();
+    let mut k = 0usize;
+    while k < nibbles.len() {
+        let (hi, s0) = nibbles[k];
+        let (lo, e0) = if k + 1 < nibbles.len() {
+            (nibbles[k + 1].0, nibbles[k + 1].1 + 1)
+        } else {
+            (0, s0 + 1)
+        };
+        bytes_with_spans.push(((hi << 4) | lo, s0, e0));
+        k += 2;
+    }
+
+    if let Some(cmap) = tounicode {
+        let mut units = Vec::new();
+        let mut pos = 0usize;
+        let mut matched_two = false;
+        while pos < bytes_with_spans.len() {
+            if pos + 1 < bytes_with_spans.len() {
+                let code2 = vec![bytes_with_spans[pos].0, bytes_with_spans[pos + 1].0];
+                if let Some(mapped) = cmap.get(&code2) {
+                    matched_two = true;
+                    let rs = bytes_with_spans[pos].1;
+                    let re = bytes_with_spans[pos + 1].2;
+                    for ch in mapped.chars() {
+                        units.push(DecodedUnit { ch, tok_idx, raw_start: rs, raw_end: re });
+                    }
+                    pos += 2;
+                    continue;
+                }
+            }
+            let code1 = vec![bytes_with_spans[pos].0];
+            if let Some(mapped) = cmap.get(&code1) {
+                let rs = bytes_with_spans[pos].1;
+                let re = bytes_with_spans[pos].2;
+                for ch in mapped.chars() {
+                    units.push(DecodedUnit { ch, tok_idx, raw_start: rs, raw_end: re });
+                }
+                pos += 1;
+                continue;
+            }
+            let (b, rs, re) = bytes_with_spans[pos];
+            units.push(DecodedUnit {
+                ch: decode_text_string(&[b]).chars().next().unwrap_or(b as char),
+                tok_idx,
+                raw_start: rs,
+                raw_end: re,
+            });
+            pos += 1;
+        }
+        return (units, matched_two);
+    }
+
+    // Heuristic for unmapped UTF-16BE / 2-byte Identity-H ASCII hex strings (`<00530045...>`).
+    let looks_utf16_ascii = bytes_with_spans.len() >= 2
+        && bytes_with_spans.len() % 2 == 0
+        && bytes_with_spans.chunks_exact(2).all(|c| c[0].0 == 0x00 && c[1].0 >= 0x20);
+    if looks_utf16_ascii {
+        let units = bytes_with_spans
+            .chunks_exact(2)
+            .map(|c| DecodedUnit {
+                ch: c[1].0 as char,
+                tok_idx,
+                raw_start: c[0].1,
+                raw_end: c[1].2,
+            })
+            .collect();
+        return (units, true);
+    }
+
+    let units = bytes_with_spans
+        .into_iter()
+        .map(|(b, rs, re)| DecodedUnit {
+            ch: decode_text_string(&[b]).chars().next().unwrap_or(b as char),
+            tok_idx,
+            raw_start: rs,
+            raw_end: re,
+        })
+        .collect();
+    (units, false)
+}
+
+fn encode_replacement_for_token(repl: &str, is_hex: bool, is_utf16: bool) -> Vec<u8> {
+    if repl.is_empty() {
+        return Vec::new();
+    }
+    if is_hex {
+        let mut out = String::with_capacity(repl.len() * if is_utf16 { 4 } else { 2 });
+        if is_utf16 {
+            for u in repl.encode_utf16() {
+                out.push_str(&format!("{u:04X}"));
+            }
+        } else {
+            for ch in repl.chars() {
+                let b = crate::annotate::char_to_winansi(ch).unwrap_or(b'?');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+        out.into_bytes()
+    } else {
+        encode_winansi_pdf_literal(repl, false).unwrap_or_default()
+    }
+}
+
+fn parse_tounicode_cmap(data: &[u8]) -> HashMap<Vec<u8>, String> {
+    let mut map = HashMap::new();
+    let text = String::from_utf8_lossy(data);
+    let mut lines = text.lines();
+    let parse_hex_bytes = |tok: &str| -> Option<Vec<u8>> {
+        let s = tok.trim().strip_prefix('<')?.strip_suffix('>')?;
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let hi = hex_nibble(bytes[i])?;
+            let lo = hex_nibble(bytes[i + 1])?;
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
+        Some(out)
+    };
+    let decode_utf16_str = |bytes: &[u8]| -> String {
+        let u: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    };
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("beginbfchar") {
+            while let Some(entry) = lines.next() {
+                let et = entry.trim();
+                if et.starts_with("endbfchar") {
+                    break;
+                }
+                let parts: Vec<&str> = et.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    if let (Some(src), Some(dst)) = (parse_hex_bytes(parts[0]), parse_hex_bytes(parts[1])) {
+                        map.insert(src, decode_utf16_str(&dst));
+                    }
+                }
+            }
+        } else if trimmed.ends_with("beginbfrange") {
+            while let Some(entry) = lines.next() {
+                let et = entry.trim();
+                if et.starts_with("endbfrange") {
+                    break;
+                }
+                let parts: Vec<&str> = et.split_whitespace().collect();
+                if parts.len() >= 3 && parts[2].starts_with('<') {
+                    if let (Some(lo), Some(hi), Some(dst)) = (
+                        parse_hex_bytes(parts[0]),
+                        parse_hex_bytes(parts[1]),
+                        parse_hex_bytes(parts[2]),
+                    ) {
+                        if lo.len() == hi.len() && lo.len() <= 2 && dst.len() >= 2 {
+                            let start_val = lo.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                            let end_val = hi.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32);
+                            let mut dst_val = u16::from_be_bytes([dst[0], dst[1]]) as u32;
+                            for code in start_val..=end_val.min(start_val.saturating_add(4096)) {
+                                let key = if lo.len() == 1 {
+                                    vec![code as u8]
+                                } else {
+                                    vec![(code >> 8) as u8, code as u8]
+                                };
+                                if let Some(ch) = char::from_u32(dst_val) {
+                                    map.insert(key, ch.to_string());
+                                }
+                                dst_val += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn page_font_tounicode_maps(doc: &Document, page: &PageNode) -> HashMap<String, HashMap<Vec<u8>, String>> {
+    let mut out = HashMap::new();
+    let Some(res) = page.effective("Resources").map(|o| doc.resolve(o)) else {
+        return out;
+    };
+    let Some(fonts) = res.as_dict().and_then(|d| d.get("Font")).map(|o| doc.resolve(o)) else {
+        return out;
+    };
+    let Some(fdict) = fonts.as_dict() else {
+        return out;
+    };
+    for (name, val) in fdict {
+        let obj = doc.resolve(val);
+        let Some(tu_obj) = obj.as_dict().and_then(|d| d.get("ToUnicode")).map(|o| doc.resolve(o)) else {
+            continue;
+        };
+        if let Object::Stream(s) = tu_obj {
+            if let Ok(decoded) = decode_stream(&s) {
+                let cmap = parse_tounicode_cmap(&decoded);
+                if !cmap.is_empty() {
+                    out.insert(name.clone(), cmap);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Replace `old` with `new` inside operands of text-showing operators (`Tj`, `TJ`, `'`, `"`)
+/// while preserving comments, whitespace, inline-image binary payloads (`BI ... ID ... EI`),
+/// and every untouched byte outside each matched span verbatim.
+pub fn replace_in_content_stream(raw: &[u8], old: &str, new: &str, case_sensitive: bool) -> (Vec<u8>, usize) {
+    replace_in_content_stream_with_cmaps(raw, old, new, case_sensitive, None)
+}
+
+fn replace_in_content_stream_with_cmaps(
+    raw: &[u8],
+    old: &str,
+    new: &str,
+    case_sensitive: bool,
+    cmaps: Option<&HashMap<String, HashMap<Vec<u8>, String>>>,
+) -> (Vec<u8>, usize) {
+    if old.is_empty() {
+        return (raw.to_vec(), 0);
+    }
+    let tokens = lex_content_stream(raw);
+    if tokens.is_empty() {
+        return (raw.to_vec(), 0);
+    }
+
+    // Byte-range replacements to apply directly to `raw`, sorted and non-overlapping.
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut count = 0usize;
+    let mut active_font: Option<String> = None;
+    let mut operands: Vec<usize> = Vec::new();
+    let mut in_array = false;
+    let mut array_items: Vec<usize> = Vec::new();
+    let mut dict_depth = 0usize;
+
+    for idx in 0..tokens.len() {
+        let tok = tokens[idx];
+        match tok.kind {
+            ContentTokenKind::DictStart => {
+                dict_depth += 1;
+            }
+            ContentTokenKind::DictEnd => {
+                dict_depth = dict_depth.saturating_sub(1);
+            }
+            ContentTokenKind::InlineImage => {
+                operands.clear();
+            }
+            ContentTokenKind::ArrayStart if dict_depth == 0 => {
+                in_array = true;
+                array_items.clear();
+                operands.push(idx);
+            }
+            ContentTokenKind::ArrayEnd if dict_depth == 0 => {
+                in_array = false;
+            }
+            ContentTokenKind::LiteralStr | ContentTokenKind::HexStr | ContentTokenKind::Name if dict_depth == 0 => {
+                if in_array {
+                    array_items.push(idx);
+                } else {
+                    operands.push(idx);
+                }
+            }
+            ContentTokenKind::Word if dict_depth == 0 => {
+                if in_array {
+                    continue;
+                }
+                let word = &raw[tok.start..tok.end];
+                if word == b"Tf" {
+                    if operands.len() >= 2 {
+                        let f_tok = tokens[operands[operands.len() - 2]];
+                        if f_tok.kind == ContentTokenKind::Name {
+                            let fname = String::from_utf8_lossy(&raw[f_tok.start + 1..f_tok.end]).into_owned();
+                            active_font = Some(fname);
+                        }
+                    }
+                    operands.clear();
+                    continue;
+                }
+                let active_cmap = active_font
+                    .as_deref()
+                    .and_then(|f| cmaps.and_then(|m| m.get(f)));
+
+                let target_tok_indices: Vec<usize> = match word {
+                    b"Tj" | b"'" | b"\"" => operands
+                        .last()
+                        .copied()
+                        .filter(|&ti| {
+                            matches!(
+                                tokens[ti].kind,
+                                ContentTokenKind::LiteralStr | ContentTokenKind::HexStr
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                    b"TJ" => {
+                        if operands
+                            .last()
+                            .map(|&ti| tokens[ti].kind == ContentTokenKind::ArrayStart)
+                            .unwrap_or(false)
+                        {
+                            array_items.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => {
+                        operands.clear();
+                        array_items.clear();
+                        continue;
+                    }
+                };
+
+                if !target_tok_indices.is_empty() {
+                    let mut spans = Vec::with_capacity(target_tok_indices.len());
+                    let mut combined = String::new();
+                    let mut unit_offsets: Vec<(usize, usize, DecodedUnit)> = Vec::new();
+                    for ti in target_tok_indices {
+                        let st = tokens[ti];
+                        let (units, is_hex, is_utf16) = match st.kind {
+                            ContentTokenKind::LiteralStr => {
+                                (decode_literal_units(raw, st, ti), false, false)
+                            }
+                            ContentTokenKind::HexStr => {
+                                let (u, u16_flag) = decode_hex_units(raw, st, ti, active_cmap);
+                                (u, true, u16_flag)
+                            }
+                            _ => continue,
+                        };
+                        for u in &units {
+                            let bs = combined.len();
+                            combined.push(u.ch);
+                            let be = combined.len();
+                            unit_offsets.push((bs, be, *u));
+                        }
+                        spans.push(EncodedSpan {
+                            tok: st,
+                            is_hex,
+                            is_utf16,
+                        });
+                    }
+
+                    let ranges = if case_sensitive {
+                        combined
+                            .match_indices(old)
+                            .map(|(s, m)| (s, s + m.len()))
+                            .collect::<Vec<_>>()
+                    } else {
+                        crate::search::find_all(&combined, old, false)
+                    };
+
+                    if !ranges.is_empty() {
+                        count += ranges.len();
+                        for (ms, me) in ranges {
+                            let matched: Vec<DecodedUnit> = unit_offsets
+                                .iter()
+                                .filter(|(bs, be, _)| *be > ms && *bs < me)
+                                .map(|(_, _, u)| *u)
+                                .collect();
+                            let Some(first) = matched.first() else { continue };
+                            let Some(last) = matched.last() else { continue };
+
+                            // Replace inside each touched token while leaving untouched bytes outside verbatim.
+                            let mut by_tok: Vec<(usize, usize, usize)> = Vec::new();
+                            for u in &matched {
+                                match by_tok.last_mut() {
+                                    Some((ti, rs, re)) if *ti == u.tok_idx => {
+                                        *rs = (*rs).min(u.raw_start);
+                                        *re = (*re).max(u.raw_end);
+                                    }
+                                    _ => by_tok.push((u.tok_idx, u.raw_start, u.raw_end)),
+                                }
+                            }
+                            let _ = &last;
+                            for (ti, rs, re) in by_tok {
+                                let repl_bytes = if ti == first.tok_idx {
+                                    let sp = spans.iter().find(|s| s.tok.start == tokens[ti].start);
+                                    let (is_hex, is_utf16) = sp
+                                        .map(|s| (s.is_hex, s.is_utf16))
+                                        .unwrap_or((false, false));
+                                    encode_replacement_for_token(new, is_hex, is_utf16)
+                                } else {
+                                    Vec::new()
+                                };
+                                edits.push((rs, re, repl_bytes));
+                            }
+                        }
+                    }
+                }
+                operands.clear();
+                array_items.clear();
+            }
+            _ => {}
+        }
+    }
+
+    if edits.is_empty() {
+        return (raw.to_vec(), 0);
+    }
+
+    edits.sort_by_key(|(s, e, _)| (*s, *e));
+    let mut out = Vec::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (s, e, repl) in edits {
+        if s < cursor {
+            continue;
+        }
+        out.extend_from_slice(&raw[cursor..s]);
+        out.extend_from_slice(&repl);
+        cursor = e;
+    }
+    out.extend_from_slice(&raw[cursor..]);
+    (out, count)
 }
 
 /// Replace text inside page content streams across the entire document.
@@ -171,7 +855,7 @@ pub fn replace_text_in_pdf(
         return Err(Error::Unsupported("search text cannot be empty".into()));
     }
     let pages = collect_pages(doc)?;
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let mut total_hits = 0usize;
 
     for page in &pages {
@@ -180,7 +864,9 @@ pub fn replace_text_in_pdf(
         if raw.is_empty() {
             continue;
         }
-        let (updated, hits) = replace_in_content_stream(&raw, old, new, case_sensitive);
+        let cmaps = page_font_tounicode_maps(doc, page);
+        let cmap_ref = if cmaps.is_empty() { None } else { Some(&cmaps) };
+        let (updated, hits) = replace_in_content_stream_with_cmaps(&raw, old, new, case_sensitive, cmap_ref);
         if hits == 0 {
             continue;
         }
@@ -198,7 +884,8 @@ pub fn replace_text_in_pdf(
     Ok((writer.finish()?, total_hits))
 }
 
-/// Strip multiple literal text targets permanently from a single page's content stream.
+/// Strip multiple text targets permanently from a single page's content stream
+/// (handles literal strings, hex strings, UTF-16BE/ToUnicode hex, and multi-operand `TJ` arrays).
 pub fn strip_texts_from_page_stream(
     doc: &Document,
     page_index: usize,
@@ -211,6 +898,8 @@ pub fn strip_texts_from_page_stream(
     let Some(page_ref) = page.r else {
         return Err(Error::Unsupported("page is not indirect".into()));
     };
+    let cmaps = page_font_tounicode_maps(doc, page);
+    let cmap_ref = if cmaps.is_empty() { None } else { Some(&cmaps) };
     let mut cur = page_content_bytes(doc, page);
     let mut total_hits = 0usize;
     for t in targets {
@@ -218,7 +907,7 @@ pub fn strip_texts_from_page_stream(
         if trimmed.is_empty() {
             continue;
         }
-        let (next, hits) = replace_in_content_stream(&cur, trimmed, "", false);
+        let (next, hits) = replace_in_content_stream_with_cmaps(&cur, trimmed, "", false, cmap_ref);
         if hits > 0 {
             cur = next;
             total_hits += hits;
@@ -227,7 +916,7 @@ pub fn strip_texts_from_page_stream(
     if total_hits == 0 {
         return Ok((doc.raw_bytes().to_vec(), 0));
     }
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let cref = writer.allocate(Object::Stream(compress_stream(&cur)));
     let mut pdict = page.dict.clone();
     pdict.insert("Contents".into(), Object::Ref(cref));
@@ -299,7 +988,7 @@ pub fn sign_document_ed25519(
     let pub_bytes = verifying_key.to_bytes();
     let pub_b64 = B64.encode(pub_bytes);
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let cat_ref = doc
         .catalog_ref()
         .ok_or_else(|| Error::Unsupported("document has no catalog".into()))?;
@@ -309,15 +998,17 @@ pub fn sign_document_ed25519(
             *r,
             doc.get_ref(*r).ok().and_then(|o| o.as_dict().cloned()).unwrap_or_default(),
         ),
+        Some(Object::Dict(d)) => (writer.allocate(Object::Null), d.clone()),
         _ => (writer.allocate(Object::Null), Dict::new()),
     };
 
-    // 64-byte Ed25519 signature placeholder (128 hex chars)
+    // 64-byte raw Ed25519 signature placeholder (128 hex chars).
+    // Uses private AcroForge Filter/SubFilter so readers do not mistake it for DER PKCS#7.
     let placeholder = vec![0u8; 64];
     let mut sig = Dict::new();
     sig.insert("Type".into(), Object::name("Sig"));
-    sig.insert("Filter".into(), Object::name("Adobe.PPKLite"));
-    sig.insert("SubFilter".into(), Object::name("adbe.pkcs7.detached"));
+    sig.insert("Filter".into(), Object::name("AcroForge.Ed25519"));
+    sig.insert("SubFilter".into(), Object::name("acroforge.ed25519.raw"));
     sig.insert("AFAlg".into(), Object::name("Ed25519-SHA256"));
     sig.insert("AFPubKey".into(), Object::Str(pub_bytes.to_vec()));
     sig.insert("Name".into(), Object::Str(encode_text_string(signer)));
@@ -443,8 +1134,69 @@ pub fn sign_document_ed25519(
     Ok((out, pub_b64))
 }
 
-/// Cryptographically verify Ed25519 signatures (plus legacy SHA-256 ByteRange seals).
-pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureInfo> {
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn load_env_trusted_keys() -> Vec<[u8; 32]> {
+    let Ok(val) = std::env::var("ACROFORGE_TRUSTED_ED25519_KEYS") else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for part in val.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = B64.decode(p) {
+            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                keys.push(arr);
+                continue;
+            }
+        }
+        if p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut arr = [0u8; 32];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                if let Ok(b) = u8::from_str_radix(&p[i * 2..i * 2 + 2], 16) {
+                    *slot = b;
+                }
+            }
+            keys.push(arr);
+        }
+    }
+    keys
+}
+
+fn byte_range_covers_full_file(raw: &[u8], br: &[usize]) -> bool {
+    if br.len() != 4 || br[0] != 0 {
+        return false;
+    }
+    let Some(end0) = br[0].checked_add(br[1]) else { return false };
+    let Some(end1) = br[2].checked_add(br[3]) else { return false };
+    if end0 >= br[2] || end1 != raw.len() {
+        return false;
+    }
+    let gap = raw[end0..br[2]].trim_ascii();
+    gap.len() >= 2
+        && gap.first() == Some(&b'<')
+        && gap.last() == Some(&b'>')
+        && gap[1..gap.len() - 1].iter().all(|b| b.is_ascii_hexdigit() || is_pdf_ws(*b))
+}
+
+/// Cryptographically verify Ed25519 signatures (plus legacy SHA-256 ByteRange seals)
+/// using trusted keys configured via `ACROFORGE_TRUSTED_ED25519_KEYS` (if any).
+pub fn verify_signatures_full(doc: &Document) -> Vec<SignatureInfo> {
+    let trusted = load_env_trusted_keys();
+    verify_signatures_with_trusted_keys(doc, &trusted)
+}
+
+/// Cryptographically verify signatures against an explicit list of trusted Ed25519 public keys.
+pub fn verify_signatures_with_trusted_keys(
+    doc: &Document,
+    trusted_keys: &[[u8; 32]],
+) -> Vec<SignatureInfo> {
     let Ok(fields) = read_fields(doc) else { return Vec::new() };
     let raw = doc.raw_bytes();
     let mut out = Vec::new();
@@ -455,7 +1207,7 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
         let Some(fnum) = f.ref_num else { continue };
         let Ok(fobj) = doc.get_ref(Ref::new(fnum, 0)) else { continue };
         let Some(vref) = fobj.as_dict().and_then(|d| d.get("V")) else {
-            out.push(crate::advanced::SignatureInfo {
+            out.push(SignatureInfo {
                 field_name: f.name,
                 signer: "(unsigned)".into(),
                 reason: String::new(),
@@ -463,6 +1215,10 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
                 date: String::new(),
                 valid: false,
                 message: "Signature field is unsigned.".into(),
+                status: SignatureStatus::Unsigned,
+                trusted: false,
+                covers_full_file: false,
+                key_fingerprint: None,
             });
             continue;
         };
@@ -474,6 +1230,8 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
                 .map(decode_text_string)
                 .unwrap_or_default()
         };
+        let filter = sig.get("Filter").and_then(|o| o.as_name()).unwrap_or("");
+        let sub_filter = sig.get("SubFilter").and_then(|o| o.as_name()).unwrap_or("");
         let stored = sig.get("Contents").and_then(|o| o.as_str_bytes()).unwrap_or(&[]);
         let br: Vec<usize> = sig
             .get("ByteRange")
@@ -481,11 +1239,25 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
             .map(|a| a.iter().filter_map(|x| x.as_i64()).map(|x| x.max(0) as usize).collect())
             .unwrap_or_default();
 
-        let (valid, message) = if br.len() == 4
-            && br[0] + br[1] <= raw.len()
-            && br[2] + br[3] <= raw.len()
-            && stored.len() == 64
-        {
+        let range_ok = br.len() == 4
+            && br[0].checked_add(br[1]).map(|e| e <= raw.len()).unwrap_or(false)
+            && br[2].checked_add(br[3]).map(|e| e <= raw.len()).unwrap_or(false);
+        let covers_full_file = range_ok && byte_range_covers_full_file(raw, &br);
+
+        let is_ed25519_sig = stored.len() == 64
+            && ((filter == "AcroForge.Ed25519" && sub_filter == "acroforge.ed25519.raw")
+                || (filter == "Adobe.PPKLite" && sig.get("AFPubKey").is_some()));
+        let is_sha256_seal = stored.len() == 32
+            && ((filter == "AcroForge.SHA256" && sub_filter == "acroforge.sha256.seal")
+                || (filter == "Adobe.PPKLite" && sub_filter == "adbe.pkcs7.detached"));
+
+        let partial_note = if !covers_full_file {
+            " Document was modified after signing (incremental update outside signed /ByteRange)."
+        } else {
+            ""
+        };
+
+        let (valid, trusted, status, key_fingerprint, message) = if range_ok && is_ed25519_sig {
             if let Some(pk_bytes) = sig.get("AFPubKey").and_then(|o| o.as_str_bytes()) {
                 let mut hasher = Sha256::new();
                 hasher.update(&raw[br[0]..br[0] + br[1]]);
@@ -493,39 +1265,99 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
                 let digest = hasher.finalize();
                 let pk_arr: Option<[u8; 32]> = pk_bytes.try_into().ok();
                 let sig_arr: Option<[u8; 64]> = stored.try_into().ok();
-                match (pk_arr.and_then(|b| VerifyingKey::from_bytes(&b).ok()), sig_arr) {
-                    (Some(vk), Some(sb)) => {
+                match (pk_arr, pk_arr.and_then(|b| VerifyingKey::from_bytes(&b).ok()), sig_arr) {
+                    (Some(pk_raw), Some(vk), Some(sb)) => {
+                        let fp = sha256_hex(&pk_raw);
                         let signature = Signature::from_bytes(&sb);
                         if vk.verify(&digest, &signature).is_ok() {
-                            (true, format!("Ed25519 asymmetric signature VERIFIED (key {}...).", &B64.encode(pk_bytes)[..8]))
+                            let is_trusted = trusted_keys.iter().any(|tk| tk == &pk_raw);
+                            let legacy_note = if filter == "Adobe.PPKLite" {
+                                " [legacy non-CMS Filter]"
+                            } else {
+                                ""
+                            };
+                            if is_trusted {
+                                (
+                                    true,
+                                    true,
+                                    SignatureStatus::Trusted,
+                                    Some(fp.clone()),
+                                    format!("Ed25519 signature VERIFIED against trusted key (AcroForge-only format{legacy_note}; SHA-256: {fp}).{partial_note}"),
+                                )
+                            } else {
+                                (
+                                    true,
+                                    false,
+                                    SignatureStatus::IntegrityOnlyUntrusted,
+                                    Some(fp.clone()),
+                                    format!("Ed25519 integrity intact (AcroForge-only format{legacy_note}), but signer identity is SELF-ASSERTED and UNTRUSTED (key SHA-256: {fp}).{partial_note}"),
+                                )
+                            }
                         } else {
-                            (false, "Ed25519 verification FAILED: document or signature was tampered.".into())
+                            (
+                                false,
+                                false,
+                                SignatureStatus::Invalid,
+                                Some(fp),
+                                "Ed25519 verification FAILED: signed bytes or signature were altered.".into(),
+                            )
                         }
                     }
-                    _ => (false, "Malformed Ed25519 public key or signature bytes.".into()),
+                    _ => (
+                        false,
+                        false,
+                        SignatureStatus::Invalid,
+                        None,
+                        "Malformed Ed25519 public key or signature bytes.".into(),
+                    ),
                 }
             } else {
-                (false, "Missing embedded verifying key (/AFPubKey).".into())
+                (
+                    false,
+                    false,
+                    SignatureStatus::Invalid,
+                    None,
+                    "Missing embedded verifying key (/AFPubKey).".into(),
+                )
             }
-        } else if br.len() == 4
-            && br[0] + br[1] <= raw.len()
-            && br[2] + br[3] <= raw.len()
-            && stored.len() == 32
-        {
+        } else if range_ok && is_sha256_seal {
             let mut hasher = Sha256::new();
             hasher.update(&raw[br[0]..br[0] + br[1]]);
             hasher.update(&raw[br[2]..br[2] + br[3]]);
             let digest = hasher.finalize();
             if digest.as_slice() == stored {
-                (true, "SHA-256 byte-range integrity seal intact.".into())
+                let legacy_note = if filter == "Adobe.PPKLite" {
+                    " [legacy non-CMS Filter]"
+                } else {
+                    ""
+                };
+                (
+                    false,
+                    false,
+                    SignatureStatus::UnkeyedIntegritySeal,
+                    None,
+                    format!("Unkeyed SHA-256 ByteRange checksum intact (AcroForge-only integrity seal{legacy_note}; does NOT authenticate signer identity).{partial_note}"),
+                )
             } else {
-                (false, "Digest mismatch: document was altered after signing.".into())
+                (
+                    false,
+                    false,
+                    SignatureStatus::Invalid,
+                    None,
+                    "Digest mismatch: document was altered after sealing.".into(),
+                )
             }
         } else {
-            (false, "Missing or invalid /ByteRange.".into())
+            (
+                false,
+                false,
+                SignatureStatus::Invalid,
+                None,
+                "Missing, invalid, or unsupported signature format /ByteRange.".into(),
+            )
         };
 
-        out.push(crate::advanced::SignatureInfo {
+        out.push(SignatureInfo {
             field_name: f.name,
             signer: text("Name"),
             reason: text("Reason"),
@@ -533,9 +1365,254 @@ pub fn verify_signatures_full(doc: &Document) -> Vec<crate::advanced::SignatureI
             date: text("M"),
             valid,
             message,
+            status,
+            trusted,
+            covers_full_file,
+            key_fingerprint,
         });
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass XML parsing & entity decoding (shared with `advanced.rs`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct XmlElement {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+    pub raw_inner: String,
+}
+
+impl XmlElement {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Decode XML predefined and numeric character references in a single pass so
+/// nested sequences such as `&amp;lt;` decode to `&lt;` instead of `<`.
+pub(crate) fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let ent = &after[..semi];
+        let decoded = match ent {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            e if e.starts_with("#x") || e.starts_with("#X") => {
+                u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
+            }
+            e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+        } else {
+            out.push('&');
+            out.push_str(ent);
+            out.push(';');
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn parse_xml_elements(xml: &str, allowed_tags: &[&str]) -> Vec<XmlElement> {
+    let mut out = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let n = bytes.len();
+
+    while i < n {
+        let Some(rel) = xml[i..].find('<') else { break };
+        let start = i + rel;
+        if xml[start..].starts_with("<!--") {
+            if let Some(end) = xml[start + 4..].find("-->") {
+                i = start + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[start..].starts_with("<?") {
+            if let Some(end) = xml[start + 2..].find("?>") {
+                i = start + 2 + end + 2;
+                continue;
+            }
+            break;
+        }
+        if xml[start..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[start + 9..].find("]]>") {
+                i = start + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if start + 1 >= n || bytes[start + 1] == b'/' || bytes[start + 1] == b'!' {
+            i = start + 1;
+            continue;
+        }
+        let mut p = start + 1;
+        while p < n && !bytes[p].is_ascii_whitespace() && bytes[p] != b'>' && bytes[p] != b'/' {
+            p += 1;
+        }
+        let tag = &xml[start + 1..p];
+        if !allowed_tags.iter().any(|t| *t == tag) {
+            i = p;
+            continue;
+        }
+        // Parse attributes inside opening tag.
+        let mut attrs = Vec::new();
+        let mut self_closing = false;
+        while p < n {
+            while p < n && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= n {
+                break;
+            }
+            if bytes[p] == b'>' {
+                p += 1;
+                break;
+            }
+            if bytes[p] == b'/' && p + 1 < n && bytes[p + 1] == b'>' {
+                self_closing = true;
+                p += 2;
+                break;
+            }
+            let ks = p;
+            while p < n && !bytes[p].is_ascii_whitespace() && bytes[p] != b'=' && bytes[p] != b'>' && bytes[p] != b'/' {
+                p += 1;
+            }
+            let key = xml[ks..p].to_string();
+            while p < n && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < n && bytes[p] == b'=' {
+                p += 1;
+                while p < n && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                let val = if p < n && (bytes[p] == b'"' || bytes[p] == b'\'') {
+                    let quote = bytes[p];
+                    p += 1;
+                    let vs = p;
+                    while p < n && bytes[p] != quote {
+                        p += 1;
+                    }
+                    let v = xml_unescape(&xml[vs..p]);
+                    if p < n {
+                        p += 1;
+                    }
+                    v
+                } else {
+                    let vs = p;
+                    while p < n && !bytes[p].is_ascii_whitespace() && bytes[p] != b'>' && bytes[p] != b'/' {
+                        p += 1;
+                    }
+                    xml_unescape(&xml[vs..p])
+                };
+                if !key.is_empty() {
+                    attrs.push((key, val));
+                }
+            } else {
+                p += 1;
+            }
+        }
+        if self_closing {
+            out.push(XmlElement {
+                tag: tag.to_string(),
+                attrs,
+                raw_inner: String::new(),
+            });
+            i = p;
+            continue;
+        }
+        let close = format!("</{tag}>");
+        if let Some(rel_end) = xml[p..].find(&close) {
+            let raw_inner = xml[p..p + rel_end].to_string();
+            out.push(XmlElement {
+                tag: tag.to_string(),
+                attrs,
+                raw_inner,
+            });
+            i = p + rel_end + close.len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn user_point_to_display(node: &PageNode, ux: f64, uy: f64, scale_by_user_unit: bool) -> (f64, f64) {
+    let [x0, y0, x1, y1] = node.crop_box();
+    let unit = if scale_by_user_unit {
+        node.dict
+            .get("UserUnit")
+            .and_then(|o| o.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    let (dx, dy) = match node.rotate() {
+        90 => (uy - y0, ux - x0),
+        180 => (x1 - ux, uy - y0),
+        270 => (y1 - uy, x1 - ux),
+        _ => (ux - x0, y1 - uy),
+    };
+    (dx * unit, dy * unit)
+}
+
+pub(crate) fn display_point_to_user(node: &PageNode, dx: f64, dy: f64) -> (f64, f64) {
+    let [x0, y0, x1, y1] = node.crop_box();
+    let unit = node
+        .dict
+        .get("UserUnit")
+        .and_then(|o| o.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let (dx, dy) = (dx / unit, dy / unit);
+    match node.rotate() {
+        90 => (x0 + dy, y0 + dx),
+        180 => (x1 - dx, y0 + dy),
+        270 => (x1 - dy, y1 - dx),
+        _ => (x0 + dx, y1 - dy),
+    }
+}
+
+fn user_rect_to_display(node: &PageNode, r: [f64; 4], scale_by_user_unit: bool) -> [f64; 4] {
+    let corners = [
+        user_point_to_display(node, r[0], r[1], scale_by_user_unit),
+        user_point_to_display(node, r[2], r[1], scale_by_user_unit),
+        user_point_to_display(node, r[2], r[3], scale_by_user_unit),
+        user_point_to_display(node, r[0], r[3], scale_by_user_unit),
+    ];
+    let mut dx0 = f64::INFINITY;
+    let mut dy0 = f64::INFINITY;
+    let mut dx1 = f64::NEG_INFINITY;
+    let mut dy1 = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        dx0 = dx0.min(x);
+        dy0 = dy0.min(y);
+        dx1 = dx1.max(x);
+        dy1 = dy1.max(y);
+    }
+    [dx0, dy0, dx1, dy1]
 }
 
 // ---------------------------------------------------------------------------
@@ -547,66 +1624,82 @@ pub fn import_comments_xfdf(doc: &Document, xfdf: &str) -> Result<(Vec<u8>, usiz
     let mut bytes = doc.raw_bytes().to_vec();
     let mut count = 0usize;
 
-    for tag in ["text", "highlight", "stamp", "square", "circle"] {
-        let open = format!("<{tag} ");
-        let close = format!("</{tag}>");
-        let mut rest = xfdf;
-        while let Some(pos) = rest.find(&open) {
-            let chunk_start = &rest[pos..];
-            let Some(end_tag) = chunk_start.find(&close) else { break };
-            let block = &chunk_start[..end_tag + close.len()];
-            rest = &chunk_start[end_tag + close.len()..];
+    for el in parse_xml_elements(xfdf, &["text", "highlight", "stamp", "square", "circle"]) {
+        let page = el
+            .attr("page")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let title = el
+            .attr("title")
+            .map(str::to_string)
+            .unwrap_or_else(|| "Imported".into());
+        let contents = parse_xml_elements(&el.raw_inner, &["contents"])
+            .into_iter()
+            .next()
+            .map(|c| xml_unescape(&c.raw_inner))
+            .unwrap_or_default();
+        let user_rect: [f64; 4] = el
+            .attr("rect")
+            .map(|r| {
+                let v: Vec<f64> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() == 4 {
+                    [v[0], v[1], v[2], v[3]]
+                } else {
+                    [72.0, 100.0, 220.0, 130.0]
+                }
+            })
+            .unwrap_or([72.0, 100.0, 220.0, 130.0]);
 
-            let page = xml_attr(block, "page")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let title = xml_attr(block, "title").unwrap_or_else(|| "Imported".into());
-            let contents = xml_inner(block, "contents").unwrap_or_default();
-            let rect: [f64; 4] = xml_attr(block, "rect")
-                .map(|r| {
-                    let v: Vec<f64> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                    if v.len() == 4 { [v[0], v[1], v[2], v[3]] } else { [72.0, 100.0, 220.0, 130.0] }
-                })
-                .unwrap_or([72.0, 100.0, 220.0, 130.0]);
-
-            let d = Document::from_bytes(bytes.clone())?;
-            let next = match tag {
-                "text" => add_note(&d, page, (rect[0], rect[1]), &contents, &title),
-                "highlight" => add_mark(&d, page, Mark::Highlight, &[rect], &AnnotStyle::highlight(), &contents, &title),
-                "stamp" => crate::advanced::add_stamp(&d, page, rect, if contents.is_empty() { "APPROVED" } else { &contents }, (0.09, 0.56, 0.24), &title),
-                "square" => add_shape(&d, page, rect, false, &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8), &contents, &title),
-                "circle" => add_shape(&d, page, rect, true, &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8), &contents, &title),
-                _ => continue,
-            };
-            if let Ok(b) = next {
-                bytes = b;
-                count += 1;
-            }
+        let d = Document::from_bytes(bytes.clone())?;
+        let pages = collect_pages(&d)?;
+        let Some(node) = pages.get(page) else { continue };
+        let disp_rect = user_rect_to_display(node, user_rect, false);
+        let disp_rect_stamp = user_rect_to_display(node, user_rect, true);
+        let next = match el.tag.as_str() {
+            "text" => add_note(&d, page, (disp_rect[0], disp_rect[1]), &contents, &title),
+            "highlight" => add_mark(
+                &d,
+                page,
+                Mark::Highlight,
+                &[disp_rect],
+                &AnnotStyle::highlight(),
+                &contents,
+                &title,
+            ),
+            "stamp" => crate::advanced::add_stamp(
+                &d,
+                page,
+                disp_rect_stamp,
+                if contents.is_empty() { "APPROVED" } else { &contents },
+                (0.09, 0.56, 0.24),
+                &title,
+            ),
+            "square" => add_shape(
+                &d,
+                page,
+                disp_rect,
+                false,
+                &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8),
+                &contents,
+                &title,
+            ),
+            "circle" => add_shape(
+                &d,
+                page,
+                disp_rect,
+                true,
+                &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8),
+                &contents,
+                &title,
+            ),
+            _ => continue,
+        };
+        if let Ok(b) = next {
+            bytes = b;
+            count += 1;
         }
     }
     Ok((bytes, count))
-}
-
-fn xml_attr(block: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=\"");
-    let start = block.find(&needle)? + needle.len();
-    let end = block[start..].find('"')?;
-    Some(block[start..start + end].to_string())
-}
-
-fn xml_inner(block: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = block.find(&open)? + open.len();
-    let end = block[start..].find(&close)?;
-    Some(
-        block[start..start + end]
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'"),
-    )
 }
 
 /// Remove an embedded file attachment by filename.
@@ -646,7 +1739,7 @@ pub fn delete_attachment(doc: &Document, target_name: &str) -> Result<Vec<u8>> {
     if !removed {
         return Err(Error::Unsupported(format!("attachment '{target_name}' not found")));
     }
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     ef.insert("Names".into(), Object::Array(kept));
     let ef_ref = writer.allocate(Object::Dict(ef));
     names.insert("EmbeddedFiles".into(), Object::Ref(ef_ref));
@@ -676,11 +1769,12 @@ pub fn create_combo_box(
     let rect = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
     let first = options.first().copied().unwrap_or("");
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let cat_ref = doc.catalog_ref().ok_or_else(|| Error::Unsupported("no catalog".into()))?;
     let mut catalog = doc.get_ref(cat_ref)?.as_dict().cloned().unwrap_or_default();
     let (af_ref, mut af_dict) = match catalog.get("AcroForm") {
         Some(Object::Ref(r)) => (*r, doc.get_ref(*r).ok().and_then(|o| o.as_dict().cloned()).unwrap_or_default()),
+        Some(Object::Dict(d)) => (writer.allocate(Object::Null), d.clone()),
         _ => (writer.allocate(Object::Null), Dict::new()),
     };
 
@@ -727,11 +1821,12 @@ pub fn create_signature_field(
     let (ux1, uy1) = display_to_user(node, rect_display[2], rect_display[1]);
     let rect = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
 
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let cat_ref = doc.catalog_ref().ok_or_else(|| Error::Unsupported("no catalog".into()))?;
     let mut catalog = doc.get_ref(cat_ref)?.as_dict().cloned().unwrap_or_default();
     let (af_ref, mut af_dict) = match catalog.get("AcroForm") {
         Some(Object::Ref(r)) => (*r, doc.get_ref(*r).ok().and_then(|o| o.as_dict().cloned()).unwrap_or_default()),
+        Some(Object::Dict(d)) => (writer.allocate(Object::Null), d.clone()),
         _ => (writer.allocate(Object::Null), Dict::new()),
     };
 
@@ -790,7 +1885,7 @@ impl LabelStyle {
 pub fn set_page_labels(doc: &Document, prefix: &str, style: LabelStyle, start_at: u32) -> Result<Vec<u8>> {
     let cat_ref = doc.catalog_ref().ok_or_else(|| Error::Unsupported("no catalog".into()))?;
     let mut cat = doc.get_ref(cat_ref)?.as_dict().cloned().unwrap_or_default();
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = crate::metadata::incremental_writer(doc);
     let mut entry = Dict::new();
     entry.insert("S".into(), Object::name(style.pdf_code()));
     if !prefix.is_empty() {
@@ -962,12 +2057,57 @@ mod tests {
         let ok = verify_signatures_full(&Document::from_bytes(signed.clone()).unwrap());
         assert_eq!(ok.len(), 1);
         assert!(ok[0].valid, "{}", ok[0].message);
+        assert_eq!(ok[0].status, SignatureStatus::IntegrityOnlyUntrusted);
+        assert!(!ok[0].trusted);
+        assert!(ok[0].covers_full_file);
+        assert_eq!(ok[0].key_fingerprint.as_ref().map(String::len), Some(64));
+
+        // Explicit trust list upgrades status to Trusted.
+        let pk_arr: [u8; 32] = B64.decode(&pk).unwrap().try_into().unwrap();
+        let trusted = verify_signatures_with_trusted_keys(&Document::from_bytes(signed.clone()).unwrap(), &[pk_arr]);
+        assert!(trusted[0].trusted);
+        assert_eq!(trusted[0].status, SignatureStatus::Trusted);
+
+        // Incremental update appended after signing keeps valid=true but sets covers_full_file=false.
+        let d_signed = Document::from_bytes(signed.clone()).unwrap();
+        let appended = crate::metadata::write(&d_signed, &crate::metadata::Metadata { title: "After".into(), ..Default::default() }).unwrap();
+        let partial = verify_signatures_full(&Document::from_bytes(appended).unwrap());
+        assert!(partial[0].valid);
+        assert!(!partial[0].covers_full_file);
 
         let mut tampered = signed;
         let pos = tampered.windows(8).position(|w| w == b"Pro Seal").expect("reason in stream");
         tampered[pos] = b'X';
         let bad = verify_signatures_full(&Document::from_bytes(tampered).unwrap());
         assert!(!bad[0].valid, "tamper must fail Ed25519 verification");
+        assert_eq!(bad[0].status, SignatureStatus::Invalid);
+    }
+
+    #[test]
+    fn replace_skips_inline_images_preserves_glyph_bytes_and_handles_hex_tj() {
+        // Inline image containing literal bytes `(SECRET)` must never be modified.
+        let img = b"q BI /W 8 /H 1 /CS /G /BPC 8 ID (SECRET) EI Q BT (caf\\351 SECRET) Tj <534543524554> Tj [(SEC) 0 (RET)] TJ ET";
+        let (out, hits) = replace_in_content_stream(img, "SECRET", "OK", true);
+        assert_eq!(hits, 3);
+        let out_s = String::from_utf8_lossy(&out);
+        assert!(out_s.contains("ID (SECRET) EI"), "inline image corrupted: {out_s}");
+        assert!(out_s.contains("(caf\\351 OK)"), "untouched \\351 lost: {out_s}");
+        assert!(out_s.contains("<4F4B> Tj"), "hex string not replaced: {out_s}");
+        assert!(out_s.contains("[(OK) 0 ()] TJ"), "TJ array not replaced: {out_s}");
+    }
+
+    #[test]
+    fn xfdf_round_trips_user_coords_and_decodes_entities_once() {
+        let doc = Document::from_bytes(crate::blank_document()).unwrap();
+        let noted = add_note(&doc, 0, (72.0, 100.0), "A&B <tag> &lt;", "O'Neil & Co").unwrap();
+        let xfdf = crate::advanced::export_comments_xfdf(&Document::from_bytes(noted).unwrap()).unwrap();
+        let (reimported, n) = import_comments_xfdf(&doc, &xfdf).unwrap();
+        assert_eq!(n, 1);
+        let list = crate::annotate::list_annots(&Document::from_bytes(reimported).unwrap()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!((list[0].rect[1] - 722.0).abs() < 1.0, "rect: {:?}", list[0].rect);
+        assert_eq!(list[0].contents, "A&B <tag> &lt;");
+        assert_eq!(list[0].author, "O'Neil & Co");
     }
 
     #[test]

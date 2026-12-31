@@ -39,7 +39,7 @@ pub fn document_markdown(session: &Session, title: &str) -> Result<String> {
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", title.trim()));
     for idx in 0..session.page_count() {
-        let items = session.page_text(idx).unwrap_or_default();
+        let items = session.page_text(idx)?;
         if idx > 0 {
             out.push_str("\n---\n\n");
         }
@@ -69,7 +69,7 @@ pub fn document_rtf(session: &Session, title: &str) -> Result<String> {
         if idx > 0 {
             out.push_str("\\page\n");
         }
-        let text = items_to_text(&session.page_text(idx).unwrap_or_default());
+        let text = items_to_text(&session.page_text(idx)?);
         for line in text.lines() {
             out.push_str(&rtf_escape(line));
             out.push_str("\\par\n");
@@ -87,7 +87,12 @@ fn rtf_escape(s: &str) -> String {
             '{' => out.push_str("\\{"),
             '}' => out.push_str("\\}"),
             c if c.is_ascii() => out.push(c),
-            c => out.push_str(&format!("\\u{}?", c as i32)),
+            c => {
+                let mut units = [0u16; 2];
+                for &unit in c.encode_utf16(&mut units).iter() {
+                    out.push_str(&format!("\\u{}?", unit as i16));
+                }
+            }
         }
     }
     out
@@ -109,7 +114,7 @@ pub fn document_xml(session: &Session, title: &str) -> Result<String> {
             "  <page number=\"{}\" width=\"{w:.2}\" height=\"{h:.2}\">\n",
             idx + 1
         ));
-        let text = items_to_text(&session.page_text(idx).unwrap_or_default());
+        let text = items_to_text(&session.page_text(idx)?);
         for line in text.lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
@@ -126,7 +131,7 @@ pub fn document_xml(session: &Session, title: &str) -> Result<String> {
 pub fn document_csv(session: &Session) -> Result<String> {
     let mut out = String::from("page,line,text\n");
     for idx in 0..session.page_count() {
-        let text = items_to_text(&session.page_text(idx).unwrap_or_default());
+        let text = items_to_text(&session.page_text(idx)?);
         for (li, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -152,7 +157,7 @@ pub fn document_docx(session: &Session, title: &str, path: impl AsRef<Path>) -> 
         if idx > 0 {
             body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
         }
-        let text = items_to_text(&session.page_text(idx).unwrap_or_default());
+        let text = items_to_text(&session.page_text(idx)?);
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -227,10 +232,18 @@ pub fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c => out.push(c),
+            c if is_valid_xml_char(c) => out.push(c),
+            _ => out.push('\u{FFFD}'),
         }
     }
     out
+}
+
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -358,5 +371,19 @@ mod tests {
         export_tiff(&s, 0, 0.5, &tiff).unwrap();
         assert!(std::fs::read(&tiff).unwrap().len() > 100);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rtf_and_xml_escape_handle_edge_chars() {
+        // U+1F600 encodes as surrogate pair 0xD83D 0xDE00 (signed i16: -10179, -8704).
+        let emoji = rtf_escape("\u{1F600}");
+        assert_eq!(emoji, "\\u-10179?\\u-8704?");
+        // BMP >= 0x8000 must be negative.
+        assert_eq!(rtf_escape("\u{20AC}"), "\\u8364?");
+        assert_eq!(rtf_escape("\u{FFFD}"), "\\u-3?");
+
+        assert_eq!(xml_escape("A & B"), "A &amp; B");
+        assert_eq!(xml_escape("A\x01B\u{FFFF}C"), "A\u{FFFD}B\u{FFFD}C");
+        assert_eq!(xml_escape("line1\nline2\t!"), "line1\nline2\t!");
     }
 }

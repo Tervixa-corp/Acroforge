@@ -23,7 +23,7 @@ pub mod assemble;
 pub mod enhance;
 pub mod pages;
 
-pub use assemble::{assemble, assemble_encrypted, Plan, PlacedPage};
+pub use assemble::{assemble, assemble_encrypted, assemble_unencrypted, Plan, PlacedPage};
 pub use enhance::{
     add_background, add_bates_numbering, add_header_footer, add_printer_marks, add_watermark,
     apply_content_overlay, display_to_user, duplicate_page, insert_blank_page, next_obj_num,
@@ -42,29 +42,20 @@ use acroforge_cos::{Document, Error, Object, Result};
 /// preserved byte for byte.
 pub fn rotate_pages(doc: &Document, pages: &[usize], delta: i32) -> Result<Vec<u8>> {
     let nodes = collect_pages(doc)?;
-    let mut w = acroforge_cos::IncrementalWriter::new(
-        doc.raw_bytes(),
-        doc.trailer(),
-        doc.object_count() as u32 + 1,
-    );
+    let mut w = enhance::incremental_writer_for(doc);
     let mut touched = 0;
     for &idx in pages {
         let Some(node) = nodes.get(idx) else { continue };
         let Some(r) = node.r else { continue };
         let mut dict = node.dict.clone();
-        // Materialise the inherited value so the delta applies to the truth.
-        if !dict.contains_key("Rotate") {
-            if let Some(inherited) = node.inherited.get("Rotate") {
-                dict.insert("Rotate".into(), inherited.clone());
-            }
-        }
-        let current = dict
-            .get("Rotate")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(0) as i32;
+        let current = node.rotate();
         let next = normalize_rotate(current + delta);
         if next == 0 {
-            dict.remove("Rotate");
+            if node.inherited_rotate() != 0 {
+                dict.insert("Rotate".into(), Object::Int(0));
+            } else {
+                dict.remove("Rotate");
+            }
         } else {
             dict.insert("Rotate".into(), Object::Int(next as i64));
         }
@@ -223,7 +214,8 @@ pub fn split_ranges(doc: &Document, ranges: &[(usize, usize)]) -> Result<Vec<Vec
             continue;
         }
         let mut plan = Plan::new();
-        for i in start..(start + count).min(n) {
+        let end = start + count.min(n - start);
+        for i in start..end {
             plan.push(PlacedPage::page(0, i));
         }
         out.push(assemble(&[doc], &plan)?);
@@ -385,5 +377,57 @@ mod tests {
         let doc = three_page_doc();
         assert!(move_page(&doc, 9, 0).is_err());
         assert!(crop_page(&doc, 9, [0.0, 0.0, 10.0, 10.0]).is_err());
+    }
+
+    #[test]
+    fn rotate_keeps_explicit_zero_under_rotated_ancestor() {
+        let mut b = PdfBuilder::new();
+        let pages_ref = Ref::new(b.next_number(), 0);
+        b.insert(pages_ref, Object::Null);
+        let p = b.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(pages_ref)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(612),
+                    Object::Int(792),
+                ]),
+            ),
+        ]));
+        b.set(
+            pages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(p)])),
+                ("Count", Object::Int(1)),
+                ("Rotate", Object::Int(90)),
+            ]),
+        );
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages_ref)),
+        ]));
+        b.root = Some(root);
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let rotated = Document::from_bytes(rotate_pages(&doc, &[0], 270).unwrap()).unwrap();
+        let page = &collect_pages(&rotated).unwrap()[0];
+        assert_eq!(page.rotate(), 0);
+        assert_eq!(page.dict.get("Rotate").and_then(|o| o.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn split_ranges_clamps_huge_count_without_overflow() {
+        let doc = three_page_doc();
+        let parts = split_ranges(&doc, &[(1, usize::MAX)]).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            collect_pages(&Document::from_bytes(parts[0].clone()).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

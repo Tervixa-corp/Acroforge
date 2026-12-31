@@ -28,11 +28,16 @@ fn page_list_of(doc: &Document) -> Result<Vec<PageInfo>> {
     pages(doc).map_err(|e| Error::Unsupported(format!("cannot read the page tree: {e}")))
 }
 
+struct HistoryEntry {
+    bytes: Vec<u8>,
+    password: Vec<u8>,
+}
+
 /// An open document.
 pub struct Session {
     path: Option<PathBuf>,
-    /// File images, oldest first. The last element is the current state.
-    history: Vec<Vec<u8>>,
+    /// File images with per-revision reopening passwords, oldest first.
+    history: Vec<HistoryEntry>,
     cursor: usize,
     doc: Document,
     page_list: Vec<PageInfo>,
@@ -57,7 +62,10 @@ impl Session {
         let page_list = page_list_of(&doc)?;
         Ok(Session {
             path: Some(path),
-            history: vec![bytes],
+            history: vec![HistoryEntry {
+                bytes,
+                password: password.to_vec(),
+            }],
             cursor: 0,
             doc,
             page_list,
@@ -80,7 +88,10 @@ impl Session {
         let page_list = page_list_of(&doc)?;
         Ok(Session {
             path: name,
-            history: vec![bytes],
+            history: vec![HistoryEntry {
+                bytes,
+                password: password.to_vec(),
+            }],
             cursor: 0,
             doc,
             page_list,
@@ -110,7 +121,7 @@ impl Session {
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.history[self.cursor]
+        &self.history[self.cursor].bytes
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -165,17 +176,28 @@ impl Session {
             .page_list
             .get(index)
             .ok_or_else(|| Error::Unsupported(format!("page {index} does not exist")))?;
+        let mut effective_scale = scale.max(0.01);
+        let width = page.display_width() * effective_scale;
+        let height = page.display_height() * effective_scale;
+        let cap = max_dimension.max(16) as f64;
+        if width > cap || height > cap {
+            let factor = (cap / width.max(height)).min(1.0);
+            effective_scale *= factor;
+        }
         let pixmap = acroforge_render::render_page(
             &self.doc,
             page,
             &RenderOptions {
-                scale,
+                scale: effective_scale,
                 max_dimension,
             },
         )
         .map_err(|e| Error::Filter(e.to_string()))?;
         Ok(acroforge_render::draw_annotations(
-            &self.doc, page, pixmap, scale,
+            &self.doc,
+            page,
+            pixmap,
+            effective_scale,
         ))
     }
 
@@ -243,7 +265,10 @@ impl Session {
         let page_list = page_list_of(&doc)?;
         // Drop any redo branch.
         self.history.truncate(self.cursor + 1);
-        self.history.push(bytes);
+        self.history.push(HistoryEntry {
+            bytes,
+            password: Vec::new(),
+        });
         if self.history.len() > HISTORY_LIMIT {
             let excess = self.history.len() - HISTORY_LIMIT;
             self.history.drain(0..excess);
@@ -261,7 +286,10 @@ impl Session {
         let doc = Document::from_bytes_with_password(bytes.clone(), password)?;
         let page_list = page_list_of(&doc)?;
         self.history.truncate(self.cursor + 1);
-        self.history.push(bytes);
+        self.history.push(HistoryEntry {
+            bytes,
+            password: password.to_vec(),
+        });
         if self.history.len() > HISTORY_LIMIT {
             let excess = self.history.len() - HISTORY_LIMIT;
             self.history.drain(0..excess);
@@ -301,8 +329,8 @@ impl Session {
     }
 
     fn restore(&mut self, target: usize) -> Result<()> {
-        let bytes = self.history[target].clone();
-        let doc = Document::from_bytes(bytes.clone())?;
+        let entry = &self.history[target];
+        let doc = Document::from_bytes_with_password(entry.bytes.clone(), &entry.password)?;
         let page_list = page_list_of(&doc)?;
         self.doc = doc;
         self.page_list = page_list;
@@ -324,15 +352,58 @@ impl Session {
     }
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        use std::io::Write;
         let path = path.as_ref().to_path_buf();
-        // Write to a sibling temp file and rename: an interrupted save must not
-        // leave a half-written document where the original used to be.
-        let tmp = path.with_extension("acroforge-tmp");
-        std::fs::write(&tmp, self.bytes())?;
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".to_string());
+        let mut seed = [0u8; 8];
+        getrandom::getrandom(&mut seed)
+            .map_err(|e| Error::Filter(format!("failed to generate temp file name: {e}")))?;
+
+        let mut chosen = None;
+        for attempt in 0u64..32 {
+            let token = u64::from_le_bytes(seed).wrapping_add(attempt);
+            let candidate = parent.join(format!(".{stem}.{token:016x}.acroforge-tmp"));
+            if candidate == path {
+                continue;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    chosen = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        std::fs::rename(&tmp, &path)?;
+        let (tmp, mut file) = chosen.ok_or_else(|| {
+            Error::Filter("could not create a unique temporary file for atomic save".into())
+        })?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(self.bytes())?;
+            file.sync_all()?;
+            drop(file);
+            // Replace atomically without removing the destination first, so a failed
+            // rename leaves the existing file intact.
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+
         self.path = Some(path.clone());
         self.dirty = false;
         Ok(path)
@@ -403,5 +474,62 @@ mod tests {
         let reopened = Session::open(&path).unwrap();
         assert_eq!(reopened.page_count(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn undo_redo_preserves_per_revision_passwords() {
+        let mut s = Session::blank().unwrap();
+        let enc1 = crate::protect::protect(
+            s.document(),
+            "pw1",
+            "owner1",
+            crate::protect::Permissions::default(),
+            crate::protect::Strength::Aes128,
+        )
+        .unwrap();
+        s.install_encrypted(enc1, b"pw1").unwrap();
+        let enc2 = crate::protect::protect(
+            s.document(),
+            "pw2",
+            "owner2",
+            crate::protect::Permissions::default(),
+            crate::protect::Strength::Aes128,
+        )
+        .unwrap();
+        s.install_encrypted(enc2, b"pw2").unwrap();
+        let plain = crate::protect::remove_protection(s.document()).unwrap();
+        s.install(plain).unwrap();
+
+        assert!(s.undo().unwrap()); // back to pw2
+        assert!(s.is_encrypted());
+        assert!(s.undo().unwrap()); // back to pw1
+        assert!(s.is_encrypted());
+        assert!(s.undo().unwrap()); // back to unencrypted
+        assert!(!s.is_encrypted());
+        assert!(s.redo().unwrap()); // forward to pw1
+        assert!(s.is_encrypted());
+        assert!(s.redo().unwrap()); // forward to pw2
+        assert!(s.is_encrypted());
+        assert!(s.redo().unwrap()); // forward to unencrypted
+        assert!(!s.is_encrypted());
+    }
+
+    #[test]
+    fn atomic_save_handles_acroforge_tmp_destination() {
+        let mut s = Session::blank().unwrap();
+        let dir = std::env::temp_dir().join("acroforge-session-tmp-collision");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sibling_tmp = dir.join("report.acroforge-tmp");
+        std::fs::write(&sibling_tmp, b"keep-me").unwrap();
+
+        let report_pdf = dir.join("report.pdf");
+        s.save_as(&report_pdf).unwrap();
+        assert_eq!(std::fs::read(&sibling_tmp).unwrap(), b"keep-me");
+
+        // Saving directly to a path ending in .acroforge-tmp also works cleanly.
+        s.save_as(&sibling_tmp).unwrap();
+        let reopened = Session::open(&sibling_tmp).unwrap();
+        assert_eq!(reopened.page_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

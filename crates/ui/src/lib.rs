@@ -7,8 +7,10 @@
 slint::include_modules!();
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use acroforge_cos::Document;
 use acroforge_doc::{
@@ -23,7 +25,7 @@ use acroforge_doc::{
     optimize_pdf, output_preview_grayscale, preflight_check, prepare_print_pdf, protect,
     remove_protection, replace_text_in_pdf, reset_form, search_and_redact, set_page_labels,
     sign_document_ed25519, verify_signatures, AnnotStyle, Bookmark, ExportFormat, LabelStyle, Mark,
-    MeasureUnit, Metadata, PageSize, Session, Severity,
+    MeasureUnit, PageSize, Session, Severity, SignatureStatus,
 };
 use acroforge_ops::{
     add_background, add_bates_numbering, add_header_footer, add_printer_marks, add_watermark,
@@ -33,7 +35,16 @@ use acroforge_ops::{
 };
 use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
-use slint::{Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{
+    CloseRequestResponse, Color, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel,
+    SharedPixelBuffer, VecModel,
+};
+
+const CONTINUOUS_WINDOW: usize = 20;
+const THUMB_WINDOW: usize = 40;
+const THUMB_CACHE_LIMIT: usize = 120;
+static OCR_SEQ: AtomicU64 = AtomicU64::new(0);
+static PRINT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedPrefs {
@@ -96,11 +107,68 @@ struct OpenDoc {
     audit: Vec<acroforge_doc::AuditFinding>,
     signatures: Vec<acroforge_doc::SignatureInfo>,
     hits: Vec<(usize, [f32; 4])>,
+    hits_generation: u64,
     active_hit: usize,
+    find_status: String,
+    pending_form_edits: BTreeMap<String, String>,
     compare_diff: Option<tiny_skia::Pixmap>,
     compare_html: String,
     compare_summary: String,
     optimize_summary: String,
+}
+
+impl OpenDoc {
+    fn is_dirty(&self) -> bool {
+        self.session.is_dirty() || !self.pending_form_edits.is_empty()
+    }
+
+    fn clamp_current_page(&mut self) {
+        let count = self.session.page_count();
+        if count == 0 {
+            self.current_page = 0;
+        } else if self.current_page >= count {
+            self.current_page = count - 1;
+        }
+    }
+
+    fn invalidate_search_if_stale(&mut self) -> bool {
+        let cur_gen = self.session.generation();
+        if self.hits_generation != cur_gen {
+            self.hits.clear();
+            self.active_hit = 0;
+            self.find_status.clear();
+            self.hits_generation = cur_gen;
+            return true;
+        }
+        false
+    }
+
+    fn refresh_after_history_change(&mut self) {
+        self.clamp_current_page();
+        self.pending_form_edits.clear();
+        self.signatures = verify_signatures(self.session.document());
+        self.invalidate_search_if_stale();
+    }
+}
+
+#[derive(Default)]
+struct UiCache {
+    active_doc_id: Option<i32>,
+    rendered_gen: Option<u64>,
+    rendered_view: String,
+    rendered_window: (usize, usize),
+    rendered_zoom_bits: u32,
+    rendered_gray: bool,
+    inspector_doc_id: Option<i32>,
+    inspector_gen: Option<u64>,
+    thumb_doc_id: Option<i32>,
+    thumb_gen: Option<u64>,
+    thumb_window: (usize, usize),
+    thumb_active_page: usize,
+    thumb_total: usize,
+    thumb_images: HashMap<usize, Image>,
+    thumb_model: Option<Rc<VecModel<ThumbItem>>>,
+    force_meta_refresh: bool,
 }
 
 struct CmdDef {
@@ -152,6 +220,8 @@ struct Controller {
     pending_password_path: Option<PathBuf>,
     drag_start: Option<(usize, f32, f32)>,
     ink_points: Vec<(f32, f32)>,
+    clipboard: Option<arboard::Clipboard>,
+    ui_cache: RefCell<UiCache>,
 }
 
 impl Controller {
@@ -164,6 +234,8 @@ impl Controller {
             pending_password_path: None,
             drag_start: None,
             ink_points: Vec::new(),
+            clipboard: None,
+            ui_cache: RefCell::new(UiCache::default()),
         }
     }
 
@@ -182,6 +254,7 @@ impl Controller {
             self.prefs.push_recent(p);
         }
         let sigs = verify_signatures(session.document());
+        let gen = session.generation();
         self.docs.push(OpenDoc {
             id,
             session,
@@ -193,7 +266,10 @@ impl Controller {
             audit: Vec::new(),
             signatures: sigs,
             hits: Vec::new(),
+            hits_generation: gen,
             active_hit: 0,
+            find_status: String::new(),
+            pending_form_edits: BTreeMap::new(),
             compare_diff: None,
             compare_html: String::new(),
             compare_summary: String::new(),
@@ -207,19 +283,288 @@ impl Controller {
         F: FnOnce(&Document) -> acroforge_cos::Result<Vec<u8>>,
     {
         let doc = self.active_doc_mut().ok_or("No document is open.")?;
+        let was_encrypted = doc.session.is_encrypted();
+        let pw_opt = doc.password.clone();
         let new_bytes = f(doc.session.document()).map_err(|e| e.to_string())?;
-        if let Some(pw) = doc.password.clone() {
+        if was_encrypted {
+            let pw = pw_opt.as_deref().unwrap_or(b"");
+            let check = Document::from_bytes_with_password(new_bytes.clone(), pw)
+                .map_err(|e| e.to_string())?;
+            if check.security().is_none() {
+                return Err(
+                    "Edit blocked: this operation would remove encryption from a password-protected document. Remove protection explicitly first."
+                        .into(),
+                );
+            }
             doc.session
-                .install_encrypted(new_bytes, &pw)
+                .install_encrypted(new_bytes, pw)
                 .map_err(|e| e.to_string())?;
         } else {
             doc.session.install(new_bytes).map_err(|e| e.to_string())?;
         }
-        if doc.current_page >= doc.session.page_count() && doc.session.page_count() > 0 {
-            doc.current_page = doc.session.page_count() - 1;
-        }
+        doc.clamp_current_page();
         doc.signatures = verify_signatures(doc.session.document());
+        doc.invalidate_search_if_stale();
         Ok(())
+    }
+}
+
+fn window_bounds(total: usize, cur: usize, window: usize) -> (usize, usize) {
+    if total <= window {
+        return (0, total);
+    }
+    let half = window / 2;
+    let start = cur.saturating_sub(half).min(total - window);
+    (start, start + window)
+}
+
+fn placeholder_thumb_image() -> Image {
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(2, 2);
+    for px in buf.make_mut_slice() {
+        *px = Rgba8Pixel {
+            r: 245,
+            g: 245,
+            b: 247,
+            a: 255,
+        };
+    }
+    Image::from_rgba8(buf)
+}
+
+fn remove_flattened_bookmark(items: &mut Vec<Bookmark>, target: usize, cur: &mut usize) -> bool {
+    for i in 0..items.len() {
+        if *cur == target {
+            items.remove(i);
+            return true;
+        }
+        *cur += 1;
+        if remove_flattened_bookmark(&mut items[i].children, target, cur) {
+            return true;
+        }
+    }
+    false
+}
+
+enum DirtyChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn prompt_unsaved_changes(title: &str) -> DirtyChoice {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let res = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("Unsaved Changes")
+        .set_description(format!(
+            "Save changes to \"{title}\" before closing?\n\nYes: Save   No: Discard changes   Cancel: Keep open"
+        ))
+        .set_buttons(MessageButtons::YesNoCancel)
+        .show();
+    match res {
+        MessageDialogResult::Yes => DirtyChoice::Save,
+        MessageDialogResult::No => DirtyChoice::Discard,
+        _ => DirtyChoice::Cancel,
+    }
+}
+
+fn flush_pending_form_edits_for_id(ctrl: &mut Controller, doc_id: i32) -> Result<usize, String> {
+    let (edits, was_encrypted, pw_opt) = {
+        let Some(doc) = ctrl.docs.iter().find(|d| d.id == doc_id) else {
+            return Ok(0);
+        };
+        if doc.pending_form_edits.is_empty() {
+            return Ok(0);
+        }
+        (
+            doc.pending_form_edits
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Vec<_>>(),
+            doc.session.is_encrypted(),
+            doc.password.clone(),
+        )
+    };
+    let pw = pw_opt.as_deref().unwrap_or(b"");
+    let count = edits.len();
+    let doc = ctrl.docs.iter_mut().find(|d| d.id == doc_id).unwrap();
+    let mut cur_bytes: Option<Vec<u8>> = None;
+    for (name, val) in &edits {
+        let next = match cur_bytes {
+            None => {
+                forms::set_field(doc.session.document(), name, val).map_err(|e| e.to_string())?
+            }
+            Some(prev) => {
+                let parsed =
+                    Document::from_bytes_with_password(prev, pw).map_err(|e| e.to_string())?;
+                forms::set_field(&parsed, name, val).map_err(|e| e.to_string())?
+            }
+        };
+        cur_bytes = Some(next);
+    }
+    if let Some(new_bytes) = cur_bytes {
+        if was_encrypted {
+            let check = Document::from_bytes_with_password(new_bytes.clone(), pw)
+                .map_err(|e| e.to_string())?;
+            if check.security().is_none() {
+                return Err(
+                    "Edit blocked: saving form edits would remove encryption from a password-protected document."
+                        .into(),
+                );
+            }
+            doc.session
+                .install_encrypted(new_bytes, pw)
+                .map_err(|e| e.to_string())?;
+        } else {
+            doc.session.install(new_bytes).map_err(|e| e.to_string())?;
+        }
+        doc.pending_form_edits.clear();
+        doc.clamp_current_page();
+        doc.signatures = verify_signatures(doc.session.document());
+        doc.invalidate_search_if_stale();
+    }
+    Ok(count)
+}
+
+fn resolve_dirty_doc_by_id(
+    win: &MainWindow,
+    ctrl: &Rc<RefCell<Controller>>,
+    doc_id: i32,
+) -> bool {
+    let (title, is_dirty, has_path) = {
+        let st = ctrl.borrow();
+        let Some(doc) = st.docs.iter().find(|d| d.id == doc_id) else {
+            return true;
+        };
+        (
+            doc.session.title(),
+            doc.is_dirty(),
+            doc.session.path().is_some(),
+        )
+    };
+    if !is_dirty {
+        return true;
+    }
+    match prompt_unsaved_changes(&title) {
+        DirtyChoice::Discard => true,
+        DirtyChoice::Cancel => false,
+        DirtyChoice::Save => {
+            let save_as_path = if has_path {
+                None
+            } else {
+                let Some(path) = FileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(&title)
+                    .save_file()
+                else {
+                    return false;
+                };
+                Some(path)
+            };
+            let mut st = ctrl.borrow_mut();
+            if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                toast(win, format!("Failed to save pending form edits: {e}"), "err");
+                return false;
+            }
+            let Some(doc) = st.docs.iter_mut().find(|d| d.id == doc_id) else {
+                return true;
+            };
+            let res = match save_as_path {
+                Some(ref p) => doc.session.save_as(p),
+                None => doc.session.save(),
+            };
+            match res {
+                Ok(saved_path) => {
+                    if save_as_path.is_some() {
+                        st.prefs.push_recent(&saved_path);
+                    }
+                    toast(
+                        win,
+                        format!(
+                            "Saved {}",
+                            saved_path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        "ok",
+                    );
+                    true
+                }
+                Err(e) => {
+                    toast(win, format!("Save failed: {e}"), "err");
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn close_tab_by_id(win: &MainWindow, ctrl: &Rc<RefCell<Controller>>, doc_id: i32) -> bool {
+    if !resolve_dirty_doc_by_id(win, ctrl, doc_id) {
+        return false;
+    }
+    let mut st = ctrl.borrow_mut();
+    let Some(idx) = st.docs.iter().position(|d| d.id == doc_id) else {
+        return false;
+    };
+    let was_active = st.active_idx == Some(idx);
+    st.docs.remove(idx);
+    st.active_idx = if st.docs.is_empty() {
+        None
+    } else if was_active {
+        Some(idx.min(st.docs.len() - 1))
+    } else {
+        st.active_idx.map(|a| if a > idx { a - 1 } else { a })
+    };
+    if was_active {
+        st.drag_start = None;
+        st.ink_points.clear();
+        win.set_drag_active(false);
+    }
+    sync_ui(win, &st);
+    true
+}
+
+fn open_in_system_viewer(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to invoke viewer launcher: {e}"))?;
+        if !status.success() {
+            return Err(format!("Viewer launcher exited with status {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|e| format!("Failed to invoke `open`: {e}"))?;
+        if !status.success() {
+            return Err(format!("`open` exited with status {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|e| format!("Failed to invoke `xdg-open`: {e}"))?;
+        if !status.success() {
+            return Err(format!("`xdg-open` exited with status {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("Opening external viewer is not supported on this platform.".into())
     }
 }
 
@@ -292,9 +637,7 @@ fn sync_palette(win: &MainWindow, query: &str) {
     win.set_palette_commands(ModelRc::new(VecModel::from(items)));
 }
 
-fn sync_ui(win: &MainWindow, ctrl: &Controller) {
-    sync_recents(win, &ctrl.prefs);
-
+fn sync_tabs(win: &MainWindow, ctrl: &Controller) {
     let tabs: Vec<TabItem> = ctrl
         .docs
         .iter()
@@ -302,28 +645,53 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
         .map(|(i, d)| TabItem {
             id: d.id,
             title: d.session.title().into(),
-            dirty: d.session.is_dirty(),
+            dirty: d.is_dirty(),
             active: ctrl.active_idx == Some(i),
         })
         .collect();
     win.set_tabs(ModelRc::new(VecModel::from(tabs)));
+}
+
+fn sync_ui(win: &MainWindow, ctrl: &Controller) {
+    sync_recents(win, &ctrl.prefs);
+    sync_tabs(win, ctrl);
 
     let Some(doc) = ctrl.active_doc() else {
+        *ctrl.ui_cache.borrow_mut() = UiCache::default();
         win.set_has_document(false);
         win.set_show_home(true);
         win.set_window_title("AcroForge — Tervixa Forge".into());
+        win.set_file_modified(false);
+        win.set_banner_kind("info".into());
+        win.set_banner_text("".into());
+        win.set_find_status("".into());
+        win.set_a11y_title("".into());
+        win.set_meta_title("".into());
+        win.set_meta_author("".into());
+        win.set_meta_subject("".into());
+        win.set_meta_keywords("".into());
+        win.set_meta_creator("".into());
+        win.set_meta_producer("".into());
         win.set_visible_pages(ModelRc::new(VecModel::from(Vec::<PageRenderItem>::new())));
         win.set_thumbnails(ModelRc::new(VecModel::from(Vec::<ThumbItem>::new())));
+        win.set_hit_boxes(ModelRc::new(VecModel::from(Vec::<SearchHitBox>::new())));
         return;
     };
 
     let s = &doc.session;
+    let gen = s.generation();
     let total = s.page_count();
     let cur = doc.current_page.min(total.saturating_sub(1));
+    let mut cache = ctrl.ui_cache.borrow_mut();
+    let doc_changed = cache.active_doc_id != Some(doc.id);
+    let refresh_meta = doc_changed || cache.force_meta_refresh;
+    let inspector_dirty =
+        cache.inspector_doc_id != Some(doc.id) || cache.inspector_gen != Some(gen);
+
     win.set_has_document(true);
     win.set_window_title(format!("{} — AcroForge · Tervixa Forge", s.title()).into());
     win.set_current_file(s.title().into());
-    win.set_file_modified(s.is_dirty());
+    win.set_file_modified(doc.is_dirty());
     win.set_can_undo(s.can_undo());
     win.set_can_redo(s.can_redo());
     win.set_current_page(cur as i32);
@@ -334,7 +702,7 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
     win.set_view_mode(doc.view_mode.clone().into());
     win.set_output_preview_gray(doc.output_preview_gray);
 
-    // Metadata & Info
+    // Metadata & Info (preserve unsaved metadata & a11y drafts across routine zoom/page syncs)
     let info = metadata::info(s.document());
     win.set_pdf_version_text(format!("PDF {}", info.version).into());
     win.set_file_size_text(format_bytes(info.size).into());
@@ -344,10 +712,14 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
             .unwrap_or_else(|| "—".into())
             .into(),
     );
-    win.set_meta_title(info.metadata.title.clone().into());
-    win.set_meta_author(info.metadata.author.clone().into());
-    win.set_meta_subject(info.metadata.subject.clone().into());
-    win.set_meta_keywords(info.metadata.keywords.clone().into());
+    if refresh_meta {
+        win.set_meta_title(info.metadata.title.clone().into());
+        win.set_meta_author(info.metadata.author.clone().into());
+        win.set_meta_subject(info.metadata.subject.clone().into());
+        win.set_meta_keywords(info.metadata.keywords.clone().into());
+        win.set_a11y_title(info.metadata.title.clone().into());
+        cache.force_meta_refresh = false;
+    }
     win.set_meta_creator(info.metadata.creator.clone().into());
     win.set_meta_producer(info.metadata.producer.clone().into());
     win.set_is_encrypted(info.encryption.is_some());
@@ -357,224 +729,432 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
             .unwrap_or_else(|| "No password restrictions applied.".into())
             .into(),
     );
-    if win.get_a11y_title().is_empty() && !info.metadata.title.is_empty() {
-        win.set_a11y_title(info.metadata.title.clone().into());
-    }
 
-    // Banner status
+    // Banner status (always clear when neither encrypted nor signed)
     if let Some(enc) = info.encryption {
         win.set_banner_kind("warn".into());
         win.set_banner_text(format!("Encrypted document ({enc})").into());
     } else if !doc.signatures.is_empty() {
-        let all_ok = doc.signatures.iter().all(|sg| sg.valid);
+        let has_invalid = doc.signatures.iter().any(|sg| {
+            matches!(
+                sg.status,
+                SignatureStatus::Invalid | SignatureStatus::Unsigned
+            )
+        });
+        let has_partial = doc.signatures.iter().any(|sg| !sg.covers_full_file);
+        let all_trusted = doc
+            .signatures
+            .iter()
+            .all(|sg| sg.status == SignatureStatus::Trusted);
+        let has_seal = doc
+            .signatures
+            .iter()
+            .any(|sg| sg.status == SignatureStatus::UnkeyedIntegritySeal);
         let count = doc.signatures.len();
-        win.set_banner_kind(if all_ok { "ok" } else { "warn" }.into());
-        win.set_banner_text(
-            if all_ok {
-                format!(
-                    "{count} digital {} verified intact.",
-                    if count == 1 { "signature" } else { "signatures" }
-                )
-            } else {
-                "Warning: one or more digital signatures failed verification.".into()
-            }
-            .into(),
-        );
+        let noun = if count == 1 { "signature" } else { "signatures" };
+        if has_invalid {
+            win.set_banner_kind("warn".into());
+            win.set_banner_text(
+                "Warning: one or more digital signatures failed verification.".into(),
+            );
+        } else if all_trusted && !has_partial {
+            win.set_banner_kind("ok".into());
+            win.set_banner_text(format!("{count} trusted digital {noun} verified intact.").into());
+        } else if has_seal {
+            win.set_banner_kind("warn".into());
+            win.set_banner_text(
+                format!("{count} unkeyed SHA-256 integrity seal(s) — NOT authenticated signatures.")
+                    .into(),
+            );
+        } else if has_partial {
+            win.set_banner_kind("warn".into());
+            win.set_banner_text(
+                format!("{count} digital {noun}: incremental changes follow the signed revision.")
+                    .into(),
+            );
+        } else {
+            win.set_banner_kind("warn".into());
+            win.set_banner_text(
+                format!("{count} self-asserted digital {noun} (integrity intact, signer untrusted).")
+                    .into(),
+            );
+        }
+    } else {
+        win.set_banner_kind("info".into());
+        win.set_banner_text("".into());
     }
 
-    // Render visible page(s) depending on view mode
-    let scale = (doc.zoom as f64 * 1.35).clamp(0.4, 3.0);
-    let page_indices: Vec<usize> = match doc.view_mode.as_str() {
-        "continuous" => (0..total.min(20)).collect(),
+    // Render visible page(s) using sliding-window virtualization in continuous mode and caching
+    let zoom_bits = doc.zoom.to_bits();
+    let vis_window: (usize, usize) = match doc.view_mode.as_str() {
+        "continuous" => {
+            if !doc_changed
+                && cache.rendered_gen == Some(gen)
+                && cache.rendered_view == "continuous"
+                && cur >= cache.rendered_window.0
+                && cur < cache.rendered_window.1
+                && cache.rendered_window.1 <= total
+            {
+                cache.rendered_window
+            } else {
+                window_bounds(total, cur, CONTINUOUS_WINDOW)
+            }
+        }
         "two" => {
             let start = (cur / 2) * 2;
-            (start..(start + 2).min(total)).collect()
+            (start, (start + 2).min(total))
         }
         _ => {
             if total > 0 {
-                vec![cur]
+                (cur, cur + 1)
             } else {
-                Vec::new()
+                (0, 0)
             }
         }
     };
 
-    let mut visible = Vec::with_capacity(page_indices.len());
-    for idx in page_indices {
-        if let Ok(raw_pix) = s.render(idx, scale, 3200) {
-            let pix = if doc.output_preview_gray {
-                output_preview_grayscale(&raw_pix)
-            } else {
-                raw_pix
-            };
-            let (pw, ph) = s.page_size(idx).unwrap_or((612.0, 792.0));
-            let rot = s.page(idx).map(|p| p.rotate).unwrap_or(0);
-            visible.push(PageRenderItem {
-                index: idx as i32,
-                image: pixmap_to_slint_image(&pix),
-                width: pw as f32,
-                height: ph as f32,
-                rotation: rot,
-            });
-        }
-    }
-    win.set_visible_pages(ModelRc::new(VecModel::from(visible)));
+    let need_render = doc_changed
+        || cache.rendered_gen != Some(gen)
+        || cache.rendered_view != doc.view_mode
+        || cache.rendered_window != vis_window
+        || cache.rendered_zoom_bits != zoom_bits
+        || cache.rendered_gray != doc.output_preview_gray;
 
-    // Render thumbnails (capped cleanly at 40 for snappy UI responsiveness)
-    let mut thumbs = Vec::new();
-    for idx in 0..total.min(40) {
-        if let Ok(tpix) = s.render(idx, 0.24, 220) {
+    if need_render {
+        let scale = (doc.zoom as f64 * 1.35).clamp(0.4, 3.0);
+        let mut visible = Vec::with_capacity(vis_window.1.saturating_sub(vis_window.0));
+        for idx in vis_window.0..vis_window.1 {
+            if let Ok(raw_pix) = s.render(idx, scale, 3200) {
+                let pix = if doc.output_preview_gray {
+                    output_preview_grayscale(&raw_pix)
+                } else {
+                    raw_pix
+                };
+                let (pw, ph) = s.page_size(idx).unwrap_or((612.0, 792.0));
+                let rot = s.page(idx).map(|p| p.rotate).unwrap_or(0);
+                visible.push(PageRenderItem {
+                    index: idx as i32,
+                    image: pixmap_to_slint_image(&pix),
+                    width: pw as f32,
+                    height: ph as f32,
+                    rotation: rot,
+                });
+            }
+        }
+        win.set_visible_pages(ModelRc::new(VecModel::from(visible)));
+        cache.rendered_gen = Some(gen);
+        cache.rendered_view = doc.view_mode.clone();
+        cache.rendered_window = vis_window;
+        cache.rendered_zoom_bits = zoom_bits;
+        cache.rendered_gray = doc.output_preview_gray;
+    }
+
+    // Keep ALL pages (0..total) in `thumbnails` for Organizer controls; lazily rasterize a sliding window.
+    let same_thumb_doc = cache.thumb_doc_id == Some(doc.id)
+        && cache.thumb_gen == Some(gen)
+        && cache.thumb_total == total
+        && cache.thumb_model.is_some();
+
+    if total == 0 {
+        cache.thumb_images.clear();
+        cache.thumb_model = None;
+        cache.thumb_doc_id = Some(doc.id);
+        cache.thumb_gen = Some(gen);
+        cache.thumb_total = 0;
+        cache.thumb_window = (0, 0);
+        cache.thumb_active_page = 0;
+        win.set_thumbnails(ModelRc::new(VecModel::from(Vec::<ThumbItem>::new())));
+    } else if same_thumb_doc {
+        let model = cache.thumb_model.clone().unwrap();
+        let old_active = cache.thumb_active_page;
+        let need_slide = cur < cache.thumb_window.0 || cur >= cache.thumb_window.1;
+        if need_slide {
+            let new_win = window_bounds(total, cur, THUMB_WINDOW);
+            for idx in new_win.0..new_win.1 {
+                if !cache.thumb_images.contains_key(&idx) {
+                    if let Ok(tpix) = s.render(idx, 0.24, 220) {
+                        let img = pixmap_to_slint_image(&tpix);
+                        cache.thumb_images.insert(idx, img.clone());
+                        model.set_row_data(
+                            idx,
+                            ThumbItem {
+                                page: idx as i32,
+                                image: img,
+                                label: format!("Page {}", idx + 1).into(),
+                                active: idx == cur,
+                            },
+                        );
+                    }
+                }
+            }
+            if cache.thumb_images.len() > THUMB_CACHE_LIMIT {
+                let mut keys: Vec<usize> = cache.thumb_images.keys().copied().collect();
+                keys.sort_by_key(|&k| k.abs_diff(cur));
+                for k in keys.into_iter().skip(THUMB_CACHE_LIMIT) {
+                    cache.thumb_images.remove(&k);
+                    model.set_row_data(
+                        k,
+                        ThumbItem {
+                            page: k as i32,
+                            image: placeholder_thumb_image(),
+                            label: format!("Page {}", k + 1).into(),
+                            active: k == cur,
+                        },
+                    );
+                }
+            }
+            cache.thumb_window = new_win;
+        }
+        if old_active != cur {
+            if let Some(mut row) = model.row_data(old_active) {
+                row.active = false;
+                model.set_row_data(old_active, row);
+            }
+            if let Some(mut row) = model.row_data(cur) {
+                row.active = true;
+                model.set_row_data(cur, row);
+            }
+            cache.thumb_active_page = cur;
+        }
+    } else {
+        if cache.thumb_doc_id != Some(doc.id) || cache.thumb_gen != Some(gen) {
+            cache.thumb_images.clear();
+        }
+        let thumb_win = window_bounds(total, cur, THUMB_WINDOW);
+        let placeholder = placeholder_thumb_image();
+        let mut thumbs = Vec::with_capacity(total);
+        for idx in 0..total {
+            let img = if idx >= thumb_win.0 && idx < thumb_win.1 {
+                if let Some(existing) = cache.thumb_images.get(&idx) {
+                    existing.clone()
+                } else if let Ok(tpix) = s.render(idx, 0.24, 220) {
+                    let rendered = pixmap_to_slint_image(&tpix);
+                    cache.thumb_images.insert(idx, rendered.clone());
+                    rendered
+                } else {
+                    placeholder.clone()
+                }
+            } else {
+                cache
+                    .thumb_images
+                    .get(&idx)
+                    .cloned()
+                    .unwrap_or_else(|| placeholder.clone())
+            };
             thumbs.push(ThumbItem {
                 page: idx as i32,
-                image: pixmap_to_slint_image(&tpix),
+                image: img,
                 label: format!("Page {}", idx + 1).into(),
                 active: idx == cur,
             });
         }
+        let model = Rc::new(VecModel::from(thumbs));
+        win.set_thumbnails(ModelRc::from(model.clone()));
+        cache.thumb_model = Some(model);
+        cache.thumb_doc_id = Some(doc.id);
+        cache.thumb_gen = Some(gen);
+        cache.thumb_total = total;
+        cache.thumb_window = thumb_win;
+        cache.thumb_active_page = cur;
     }
-    win.set_thumbnails(ModelRc::new(VecModel::from(thumbs)));
 
-    // Bookmarks
-    let page_refs: Vec<acroforge_cos::Ref> = acroforge_ops::collect_pages(s.document())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|p| p.r)
-        .collect();
-    let bm_tree = bookmarks::read(s.document(), &page_refs);
-    let bm_flat: Vec<BookmarkItem> = Bookmark::flatten(&bm_tree)
-        .into_iter()
-        .map(|(depth, b)| BookmarkItem {
-            title: b.title.clone().into(),
-            page: b.page.unwrap_or(0) as i32,
-            depth: depth as i32,
-        })
-        .collect();
-    win.set_bookmarks(ModelRc::new(VecModel::from(bm_flat)));
+    cache.active_doc_id = Some(doc.id);
 
-    // Comments / Annotations
-    let annots = acroforge_doc::annotate::list_annots(s.document())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| {
-            let (r, g, b) = a.color.unwrap_or((0.95, 0.78, 0.12));
-            CommentItem {
-                page: a.page as i32,
-                index_on_page: a.index as i32,
-                subtype: a.subtype.into(),
-                author: a.author.into(),
-                contents: a.contents.into(),
-                color: Color::from_rgb_u8(
-                    (r.clamp(0.0, 1.0) * 255.0) as u8,
-                    (g.clamp(0.0, 1.0) * 255.0) as u8,
-                    (b.clamp(0.0, 1.0) * 255.0) as u8,
-                ),
-            }
-        })
-        .collect::<Vec<_>>();
-    win.set_comments(ModelRc::new(VecModel::from(annots)));
+    // Rebuild inspector collections only when the active document or its generation changes
+    if inspector_dirty {
+        // Bookmarks
+        let page_refs: Vec<acroforge_cos::Ref> = acroforge_ops::collect_pages(s.document())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.r)
+            .collect();
+        let bm_tree = bookmarks::read(s.document(), &page_refs);
+        let bm_flat: Vec<BookmarkItem> = Bookmark::flatten(&bm_tree)
+            .into_iter()
+            .map(|(depth, b)| BookmarkItem {
+                title: b.title.clone().into(),
+                page: b.page.unwrap_or(0) as i32,
+                depth: depth as i32,
+            })
+            .collect();
+        win.set_bookmarks(ModelRc::new(VecModel::from(bm_flat)));
 
-    // Form fields
-    let form_rows: Vec<FormFieldItem> = forms::read_fields(s.document())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|f| {
-            let is_cb = matches!(f.kind, acroforge_doc::FieldKind::CheckBox);
-            let kind = match f.kind {
-                acroforge_doc::FieldKind::Text { .. } => "Text",
-                acroforge_doc::FieldKind::CheckBox => "Checkbox",
-                acroforge_doc::FieldKind::RadioGroup => "Radio",
-                acroforge_doc::FieldKind::ComboBox { .. } => "Dropdown",
-                acroforge_doc::FieldKind::ListBox { .. } => "List",
-                acroforge_doc::FieldKind::PushButton => "Button",
-                acroforge_doc::FieldKind::Signature => "Signature",
-                acroforge_doc::FieldKind::Unknown => "Field",
-            };
-            let page = f.page().unwrap_or(0) as i32;
-            FormFieldItem {
-                checked: f.is_checked(),
-                name: f.name.into(),
-                kind: kind.into(),
-                value: f.value.into(),
-                is_checkbox: is_cb,
-                read_only: f.read_only,
-                page,
-            }
-        })
-        .collect();
-    win.set_form_fields(ModelRc::new(VecModel::from(form_rows)));
+        // Comments / Annotations
+        let annots = acroforge_doc::annotate::list_annots(s.document())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| {
+                let (r, g, b) = a.color.unwrap_or((0.95, 0.78, 0.12));
+                CommentItem {
+                    page: a.page as i32,
+                    index_on_page: a.index as i32,
+                    subtype: a.subtype.into(),
+                    author: a.author.into(),
+                    contents: a.contents.into(),
+                    color: Color::from_rgb_u8(
+                        (r.clamp(0.0, 1.0) * 255.0) as u8,
+                        (g.clamp(0.0, 1.0) * 255.0) as u8,
+                        (b.clamp(0.0, 1.0) * 255.0) as u8,
+                    ),
+                }
+            })
+            .collect::<Vec<_>>();
+        win.set_comments(ModelRc::new(VecModel::from(annots)));
 
-    // Attachments
-    let atts: Vec<AttachmentRow> = list_attachments(s.document())
-        .into_iter()
-        .map(|a| AttachmentRow {
-            name: a.name.into(),
-            desc: a.description.into(),
-            size_text: format_bytes(a.size).into(),
-        })
-        .collect();
-    win.set_attachments(ModelRc::new(VecModel::from(atts)));
+        // Form fields (overlay pending unsaved text drafts)
+        let form_rows: Vec<FormFieldItem> = forms::read_fields(s.document())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| {
+                let is_cb = matches!(f.kind, acroforge_doc::FieldKind::CheckBox);
+                let kind = match f.kind {
+                    acroforge_doc::FieldKind::Text { .. } => "Text",
+                    acroforge_doc::FieldKind::CheckBox => "Checkbox",
+                    acroforge_doc::FieldKind::RadioGroup => "Radio",
+                    acroforge_doc::FieldKind::ComboBox { .. } => "Dropdown",
+                    acroforge_doc::FieldKind::ListBox { .. } => "List",
+                    acroforge_doc::FieldKind::PushButton => "Button",
+                    acroforge_doc::FieldKind::Signature => "Signature",
+                    acroforge_doc::FieldKind::Unknown => "Field",
+                };
+                let checked = f.is_checked();
+                let page = f.page().unwrap_or(0) as i32;
+                let value = doc
+                    .pending_form_edits
+                    .get(&f.name)
+                    .cloned()
+                    .unwrap_or(f.value);
+                FormFieldItem {
+                    checked,
+                    name: f.name.into(),
+                    kind: kind.into(),
+                    value: value.into(),
+                    is_checkbox: is_cb,
+                    read_only: f.read_only,
+                    page,
+                }
+            })
+            .collect();
+        win.set_form_fields(ModelRc::new(VecModel::from(form_rows)));
 
-    // Signatures
+        // Attachments
+        let atts: Vec<AttachmentRow> = list_attachments(s.document())
+            .into_iter()
+            .map(|a| AttachmentRow {
+                name: a.name.into(),
+                desc: a.description.into(),
+                size_text: format_bytes(a.size).into(),
+            })
+            .collect();
+        win.set_attachments(ModelRc::new(VecModel::from(atts)));
+
+        // Asset inventories
+        let fonts_rows: Vec<InventoryRow> = list_fonts(s.document())
+            .into_iter()
+            .map(|f| InventoryRow {
+                primary: f.name.into(),
+                secondary: f.subtype.into(),
+                badge: if f.embedded { "Embedded" } else { "Std" }.into(),
+            })
+            .collect();
+        win.set_fonts_list(ModelRc::new(VecModel::from(fonts_rows)));
+
+        let img_rows: Vec<InventoryRow> = list_images(s.document())
+            .into_iter()
+            .map(|im| InventoryRow {
+                primary: im.name.into(),
+                secondary: format!("{}×{}", im.width, im.height).into(),
+                badge: format!("p.{}", im.page + 1).into(),
+            })
+            .collect();
+        win.set_images_list(ModelRc::new(VecModel::from(img_rows)));
+
+        let layer_rows: Vec<InventoryRow> = list_layers(s.document())
+            .into_iter()
+            .map(|l| InventoryRow {
+                primary: l.name.into(),
+                secondary: String::new().into(),
+                badge: "OCG".into(),
+            })
+            .collect();
+        win.set_layers_list(ModelRc::new(VecModel::from(layer_rows)));
+
+        // Low-level COS inspector summary
+        let raw_insp = inspect_raw(s.document());
+        win.set_cos_inspector_text(
+            format!(
+                "Objects: {}  ·  Streams: {}\nAcroForm: {}  ·  Outlines: {}\nStructTree: {}  ·  XMP: {}\nTrailer: {}",
+                raw_insp.object_count,
+                raw_insp.stream_count,
+                if raw_insp.has_acroform { "Yes" } else { "No" },
+                if raw_insp.has_outlines { "Yes" } else { "No" },
+                if raw_insp.has_struct_tree { "Yes" } else { "No" },
+                if raw_insp.has_metadata_xmp { "Yes" } else { "No" },
+                raw_insp.trailer_keys.join(", ")
+            )
+            .into(),
+        );
+
+        cache.inspector_doc_id = Some(doc.id);
+        cache.inspector_gen = Some(gen);
+    }
+
+    drop(cache);
+
+    // Signatures (surface status, trust, and partial-range honestly)
     let sig_rows: Vec<SignatureRow> = doc
         .signatures
         .iter()
-        .map(|sg| SignatureRow {
-            field: sg.field_name.clone().into(),
-            signer: sg.signer.clone().into(),
-            reason: sg.reason.clone().into(),
-            date: sg.date.clone().into(),
-            valid: sg.valid,
-            message: sg.message.clone().into(),
+        .map(|sg| {
+            let status_label = match sg.status {
+                SignatureStatus::Trusted => {
+                    if sg.covers_full_file {
+                        "Trusted"
+                    } else {
+                        "Trusted (modified after signing)"
+                    }
+                }
+                SignatureStatus::IntegrityOnlyUntrusted => {
+                    if sg.covers_full_file {
+                        "Self-asserted / untrusted"
+                    } else {
+                        "Untrusted (modified after signing)"
+                    }
+                }
+                SignatureStatus::UnkeyedIntegritySeal => {
+                    if sg.covers_full_file {
+                        "Unkeyed SHA-256 seal (not authenticated)"
+                    } else {
+                        "Unkeyed SHA-256 seal (modified after signing)"
+                    }
+                }
+                SignatureStatus::Unsigned => "Unsigned",
+                SignatureStatus::Invalid => "Invalid",
+            };
+            let fp_suffix = sg
+                .key_fingerprint
+                .as_deref()
+                .map(|fp| {
+                    let short: String = fp.chars().take(12).collect();
+                    format!(" · fp:{short}…")
+                })
+                .unwrap_or_default();
+            let detail = if sg.message.is_empty() {
+                format!("[{status_label}]{fp_suffix}")
+            } else {
+                format!("[{status_label}] {}{fp_suffix}", sg.message)
+            };
+            SignatureRow {
+                field: sg.field_name.clone().into(),
+                signer: sg.signer.clone().into(),
+                reason: sg.reason.clone().into(),
+                date: sg.date.clone().into(),
+                valid: sg.status == SignatureStatus::Trusted && sg.covers_full_file,
+                message: detail.into(),
+            }
         })
         .collect();
     win.set_signatures(ModelRc::new(VecModel::from(sig_rows)));
-
-    // Asset inventories
-    let fonts_rows: Vec<InventoryRow> = list_fonts(s.document())
-        .into_iter()
-        .map(|f| InventoryRow {
-            primary: f.name.into(),
-            secondary: f.subtype.into(),
-            badge: if f.embedded { "Embedded" } else { "Std" }.into(),
-        })
-        .collect();
-    win.set_fonts_list(ModelRc::new(VecModel::from(fonts_rows)));
-
-    let img_rows: Vec<InventoryRow> = list_images(s.document())
-        .into_iter()
-        .map(|im| InventoryRow {
-            primary: im.name.into(),
-            secondary: format!("{}×{}", im.width, im.height).into(),
-            badge: format!("p.{}", im.page + 1).into(),
-        })
-        .collect();
-    win.set_images_list(ModelRc::new(VecModel::from(img_rows)));
-
-    let layer_rows: Vec<InventoryRow> = list_layers(s.document())
-        .into_iter()
-        .map(|l| InventoryRow {
-            primary: l.name.into(),
-            secondary: String::new().into(),
-            badge: "OCG".into(),
-        })
-        .collect();
-    win.set_layers_list(ModelRc::new(VecModel::from(layer_rows)));
-
-    // Low-level COS inspector summary
-    let raw_insp = inspect_raw(s.document());
-    win.set_cos_inspector_text(
-        format!(
-            "Objects: {}  ·  Streams: {}\nAcroForm: {}  ·  Outlines: {}\nStructTree: {}  ·  XMP: {}\nTrailer: {}",
-            raw_insp.object_count,
-            raw_insp.stream_count,
-            if raw_insp.has_acroform { "Yes" } else { "No" },
-            if raw_insp.has_outlines { "Yes" } else { "No" },
-            if raw_insp.has_struct_tree { "Yes" } else { "No" },
-            if raw_insp.has_metadata_xmp { "Yes" } else { "No" },
-            raw_insp.trailer_keys.join(", ")
-        )
-        .into(),
-    );
 
     // Audit findings
     let audit_rows: Vec<AuditRow> = doc
@@ -594,20 +1174,26 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
         .collect();
     win.set_audit_findings(ModelRc::new(VecModel::from(audit_rows)));
 
-    // Search highlight boxes (normalized 0..1)
-    let hit_boxes: Vec<SearchHitBox> = doc
-        .hits
-        .iter()
-        .enumerate()
-        .map(|(i, &(pg, bb))| SearchHitBox {
-            page: pg as i32,
-            x: bb[0],
-            y: bb[1],
-            w: bb[2],
-            h: bb[3],
-            active: i == doc.active_hit,
-        })
-        .collect();
+    // Search highlight boxes (normalized 0..1; guarded against stale generation)
+    let hits_fresh = doc.hits_generation == gen;
+    win.set_find_status(if hits_fresh { doc.find_status.clone() } else { String::new() }.into());
+    let hit_boxes: Vec<SearchHitBox> = if hits_fresh {
+        doc.hits
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(pg, _))| pg < total)
+            .map(|(i, &(pg, bb))| SearchHitBox {
+                page: pg as i32,
+                x: bb[0],
+                y: bb[1],
+                w: bb[2],
+                h: bb[3],
+                active: i == doc.active_hit,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     win.set_hit_boxes(ModelRc::new(VecModel::from(hit_boxes)));
 
     // Compare diff & optimize summary
@@ -802,8 +1388,10 @@ fn run_search(win: &MainWindow, ctrl: &mut Controller, query: &str) {
     let Some(doc) = ctrl.active_doc_mut() else { return };
     doc.hits.clear();
     doc.active_hit = 0;
+    doc.hits_generation = doc.session.generation();
     let needle = query.trim();
     if needle.is_empty() {
+        doc.find_status.clear();
         win.set_find_status("".into());
         sync_ui(win, ctrl);
         return;
@@ -866,18 +1454,19 @@ fn run_search(win: &MainWindow, ctrl: &mut Controller, query: &str) {
 
     if let Some(&(pg, _)) = doc.hits.first() {
         doc.current_page = pg;
-        win.set_find_status(format!("1 of {}", doc.hits.len()).into());
+        doc.find_status = format!("1 of {}", doc.hits.len());
     } else {
-        win.set_find_status("No matches".into());
+        doc.find_status = "No matches".into();
     }
+    win.set_find_status(doc.find_status.clone().into());
     sync_ui(win, ctrl);
 }
 
-fn dispatch_command(win: &MainWindow, ctrl: &mut Controller, cmd: &str) {
+fn dispatch_command(win: &MainWindow, ctrl: &Rc<RefCell<Controller>>, cmd: &str) {
     match cmd {
         "file.open" => {
             if let Some(path) = FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
-                open_path(win, ctrl, path, None);
+                open_path(win, &mut ctrl.borrow_mut(), path, None);
             }
         }
         "file.new" => {
@@ -891,13 +1480,14 @@ fn dispatch_command(win: &MainWindow, ctrl: &mut Controller, cmd: &str) {
                 match create_from_images(&paths) {
                     Ok(bytes) => {
                         if let Ok(s) = Session::from_bytes(bytes, None) {
-                            ctrl.install_new_doc(s, None);
+                            let mut st = ctrl.borrow_mut();
+                            st.install_new_doc(s, None);
                             win.set_show_home(false);
-                            toast(&win, format!("Created PDF from {} image(s)", paths.len()), "ok");
-                            sync_ui(win, ctrl);
+                            toast(win, format!("Created PDF from {} image(s)", paths.len()), "ok");
+                            sync_ui(win, &st);
                         }
                     }
-                    Err(e) => toast(&win, format!("Image import failed: {e}"), "err"),
+                    Err(e) => toast(win, format!("Image import failed: {e}"), "err"),
                 }
             }
         }
@@ -915,23 +1505,24 @@ fn dispatch_command(win: &MainWindow, ctrl: &mut Controller, cmd: &str) {
                         match create_from_text(&text, &title, PageSize::A4, 11.0) {
                             Ok(bytes) => {
                                 if let Ok(s) = Session::from_bytes(bytes, None) {
-                                    ctrl.install_new_doc(s, None);
+                                    let mut st = ctrl.borrow_mut();
+                                    st.install_new_doc(s, None);
                                     win.set_show_home(false);
-                                    toast(&win, "Converted text to PDF", "ok");
-                                    sync_ui(win, ctrl);
+                                    toast(win, "Converted text to PDF", "ok");
+                                    sync_ui(win, &st);
                                 }
                             }
-                            Err(e) => toast(&win, format!("Conversion failed: {e}"), "err"),
+                            Err(e) => toast(win, format!("Conversion failed: {e}"), "err"),
                         }
                     }
-                    Err(e) => toast(&win, format!("Read error: {e}"), "err"),
+                    Err(e) => toast(win, format!("Read error: {e}"), "err"),
                 }
             }
         }
         "create.combine" => {
             if let Some(paths) = FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
                 if paths.len() < 2 {
-                    toast(&win, "Select at least two PDFs to combine.", "warn");
+                    toast(win, "Select at least two PDFs to combine.", "warn");
                     return;
                 }
                 let mut loaded = Vec::new();
@@ -939,7 +1530,7 @@ fn dispatch_command(win: &MainWindow, ctrl: &mut Controller, cmd: &str) {
                     match std::fs::read(p).ok().and_then(|b| Document::from_bytes(b).ok()) {
                         Some(d) => loaded.push(d),
                         None => {
-                            toast(&win, format!("Could not read {}", p.display()), "err");
+                            toast(win, format!("Could not read {}", p.display()), "err");
                             return;
                         }
                     }
@@ -948,134 +1539,172 @@ fn dispatch_command(win: &MainWindow, ctrl: &mut Controller, cmd: &str) {
                 match merge(&refs) {
                     Ok(bytes) => {
                         if let Ok(s) = Session::from_bytes(bytes, None) {
-                            ctrl.install_new_doc(s, None);
+                            let mut st = ctrl.borrow_mut();
+                            st.install_new_doc(s, None);
                             win.set_show_home(false);
-                            toast(&win, format!("Combined {} PDFs", paths.len()), "ok");
-                            sync_ui(win, ctrl);
+                            toast(win, format!("Combined {} PDFs", paths.len()), "ok");
+                            sync_ui(win, &st);
                         }
                     }
-                    Err(e) => toast(&win, format!("Combine failed: {e}"), "err"),
+                    Err(e) => toast(win, format!("Combine failed: {e}"), "err"),
                 }
             }
         }
         "file.save" => {
-            let has_path = ctrl.active_doc().and_then(|d| d.session.path()).is_some();
+            let doc_info = ctrl
+                .borrow()
+                .active_doc()
+                .map(|d| (d.id, d.session.path().is_some()));
+            let Some((doc_id, has_path)) = doc_info else { return };
             if !has_path {
                 dispatch_command(win, ctrl, "file.save_as");
                 return;
             }
-            if let Some(doc) = ctrl.active_doc_mut() {
+            let mut st = ctrl.borrow_mut();
+            if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                toast(win, format!("Failed to flush form edits: {e}"), "err");
+                return;
+            }
+            if let Some(doc) = st.active_doc_mut() {
                 match doc.session.save() {
                     Ok(p) => {
-                        toast(&win, format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()), "ok");
-                        sync_ui(win, ctrl);
+                        toast(win, format!("Saved {}", p.file_name().unwrap_or_default().to_string_lossy()), "ok");
+                        sync_ui(win, &st);
                     }
-                    Err(e) => toast(&win, format!("Save failed: {e}"), "err"),
+                    Err(e) => toast(win, format!("Save failed: {e}"), "err"),
                 }
             }
         }
         "file.save_as" => {
+            let doc_id = ctrl.borrow().active_doc().map(|d| d.id);
+            let Some(doc_id) = doc_id else { return };
             if let Some(path) = FileDialog::new()
                 .add_filter("PDF", &["pdf"])
                 .set_file_name("document.pdf")
                 .save_file()
             {
-                if let Some(doc) = ctrl.active_doc_mut() {
+                let mut st = ctrl.borrow_mut();
+                if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                    toast(win, format!("Failed to flush form edits: {e}"), "err");
+                    return;
+                }
+                if let Some(doc) = st.active_doc_mut() {
                     match doc.session.save_as(&path) {
                         Ok(_) => {
                             let saved = path.clone();
-                            ctrl.prefs.push_recent(&saved);
-                            toast(&win, format!("Saved as {}", saved.display()), "ok");
-                            sync_ui(win, ctrl);
+                            st.prefs.push_recent(&saved);
+                            toast(win, format!("Saved as {}", saved.display()), "ok");
+                            sync_ui(win, &st);
                         }
-                        Err(e) => toast(&win, format!("Save As failed: {e}"), "err"),
+                        Err(e) => toast(win, format!("Save As failed: {e}"), "err"),
                     }
                 }
             }
         }
         "file.print" => {
-            if ctrl.active_doc().is_none() {
+            if ctrl.borrow().active_doc().is_none() {
                 toast(win, "Open a PDF before printing.", "warn");
                 return;
             }
             win.set_show_print_modal(true);
         }
         "file.close" => {
-            if let Some(i) = ctrl.active_idx {
-                ctrl.docs.remove(i);
-                ctrl.active_idx = if ctrl.docs.is_empty() {
-                    None
-                } else {
-                    Some(i.min(ctrl.docs.len() - 1))
-                };
-                sync_ui(win, ctrl);
+            let active_id = ctrl.borrow().active_doc().map(|d| d.id);
+            if let Some(id) = active_id {
+                close_tab_by_id(win, ctrl, id);
             }
         }
         "edit.undo" => {
-            if let Some(doc) = ctrl.active_doc_mut() {
-                if let Ok(true) = doc.session.undo() {
-                    sync_ui(win, ctrl);
+            let mut st = ctrl.borrow_mut();
+            let res = st.active_doc_mut().map(|doc| {
+                let r = doc.session.undo();
+                if matches!(r, Ok(true)) {
+                    doc.refresh_after_history_change();
                 }
+                r
+            });
+            match res {
+                Some(Ok(true)) => sync_ui(win, &st),
+                Some(Ok(false)) | None => {}
+                Some(Err(e)) => toast(win, format!("Undo failed: {e}"), "err"),
             }
         }
         "edit.redo" => {
-            if let Some(doc) = ctrl.active_doc_mut() {
-                if let Ok(true) = doc.session.redo() {
-                    sync_ui(win, ctrl);
+            let mut st = ctrl.borrow_mut();
+            let res = st.active_doc_mut().map(|doc| {
+                let r = doc.session.redo();
+                if matches!(r, Ok(true)) {
+                    doc.refresh_after_history_change();
                 }
+                r
+            });
+            match res {
+                Some(Ok(true)) => sync_ui(win, &st),
+                Some(Ok(false)) | None => {}
+                Some(Err(e)) => toast(win, format!("Redo failed: {e}"), "err"),
             }
         }
         "edit.find" => {
             win.set_show_find_bar(!win.get_show_find_bar());
         }
         "view.zoom_in" => {
-            if let Some(doc) = ctrl.active_doc_mut() {
+            let mut st = ctrl.borrow_mut();
+            if let Some(doc) = st.active_doc_mut() {
                 doc.zoom = (doc.zoom * 1.18).clamp(0.25, 4.0);
-                sync_ui(win, ctrl);
+                sync_ui(win, &st);
             }
         }
         "view.zoom_out" => {
-            if let Some(doc) = ctrl.active_doc_mut() {
+            let mut st = ctrl.borrow_mut();
+            if let Some(doc) = st.active_doc_mut() {
                 doc.zoom = (doc.zoom / 1.18).clamp(0.25, 4.0);
-                sync_ui(win, ctrl);
+                sync_ui(win, &st);
             }
         }
         "view.fit_page" => {
             let dims = ctrl
+                .borrow()
                 .active_doc()
                 .and_then(|d| d.session.page_size(d.current_page))
                 .unwrap_or((612.0, 792.0));
             let fit = compute_fit_zoom(win, dims.0, dims.1, true, 1.0);
-            if let Some(doc) = ctrl.active_doc_mut() {
+            let mut st = ctrl.borrow_mut();
+            if let Some(doc) = st.active_doc_mut() {
                 doc.zoom = fit;
-                sync_ui(win, ctrl);
+                sync_ui(win, &st);
             }
         }
         "view.fit_width" => {
             let dims = ctrl
+                .borrow()
                 .active_doc()
                 .and_then(|d| d.session.page_size(d.current_page))
                 .unwrap_or((612.0, 792.0));
             let fit = compute_fit_zoom(win, dims.0, dims.1, false, 3.0);
-            if let Some(doc) = ctrl.active_doc_mut() {
+            let mut st = ctrl.borrow_mut();
+            if let Some(doc) = st.active_doc_mut() {
                 doc.zoom = fit;
-                sync_ui(win, ctrl);
+                sync_ui(win, &st);
             }
         }
         "view.theme" => {
             let next = !win.global::<Theme>().get_dark_mode();
             win.invoke_sync_color_scheme(next);
             apply_windows_titlebar_theme(next);
-            ctrl.prefs.dark_mode = next;
-            ctrl.prefs.save();
+            let mut st = ctrl.borrow_mut();
+            st.prefs.dark_mode = next;
+            st.prefs.save();
         }
-        "org.reverse" => match ctrl.apply_edit(|d| reverse_pages(d)) {
-            Ok(_) => {
-                toast(&win, "Reversed page order", "ok");
-                sync_ui(win, ctrl);
+        "org.reverse" => {
+            let mut st = ctrl.borrow_mut();
+            match st.apply_edit(|d| reverse_pages(d)) {
+                Ok(_) => {
+                    toast(win, "Reversed page order", "ok");
+                    sync_ui(win, &st);
+                }
+                Err(e) => toast(win, e, "err"),
             }
-            Err(e) => toast(&win, e, "err"),
-        },
+        }
         "app.palette" => {
             let open = !win.get_show_palette();
             win.set_show_palette(open);
@@ -1140,7 +1769,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_command(move |cmd| {
             if let Some(win) = w.upgrade() {
-                dispatch_command(&win, &mut c.borrow_mut(), cmd.as_str());
+                dispatch_command(&win, &c, cmd.as_str());
             }
         });
     }
@@ -1148,7 +1777,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_run_palette_cmd(move |cmd| {
             if let Some(win) = w.upgrade() {
-                dispatch_command(&win, &mut c.borrow_mut(), cmd.as_str());
+                dispatch_command(&win, &c, cmd.as_str());
             }
         });
     }
@@ -1166,6 +1795,11 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
                 if let Some(idx) = st.docs.iter().position(|d| d.id == id) {
+                    if st.active_idx != Some(idx) {
+                        st.drag_start = None;
+                        st.ink_points.clear();
+                        win.set_drag_active(false);
+                    }
                     st.active_idx = Some(idx);
                     sync_ui(&win, &st);
                 }
@@ -1176,16 +1810,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_close_tab(move |id| {
             if let Some(win) = w.upgrade() {
-                let mut st = c.borrow_mut();
-                if let Some(idx) = st.docs.iter().position(|d| d.id == id) {
-                    st.docs.remove(idx);
-                    st.active_idx = if st.docs.is_empty() {
-                        None
-                    } else {
-                        Some(idx.min(st.docs.len() - 1))
-                    };
-                    sync_ui(&win, &st);
-                }
+                close_tab_by_id(&win, &c, id);
             }
         });
     }
@@ -1316,7 +1941,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_toggle_theme(move || {
             if let Some(win) = w.upgrade() {
-                dispatch_command(&win, &mut c.borrow_mut(), "view.theme");
+                dispatch_command(&win, &c, "view.theme");
             }
         });
     }
@@ -1355,10 +1980,17 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
                 if let Some(doc) = st.active_doc_mut() {
-                    if !doc.hits.is_empty() {
+                    if doc.invalidate_search_if_stale() {
+                        win.set_find_status("".into());
+                        sync_ui(&win, &st);
+                        return;
+                    }
+                    let total = doc.session.page_count();
+                    if !doc.hits.is_empty() && total > 0 {
                         doc.active_hit = (doc.active_hit + 1) % doc.hits.len();
-                        doc.current_page = doc.hits[doc.active_hit].0;
-                        win.set_find_status(format!("{} of {}", doc.active_hit + 1, doc.hits.len()).into());
+                        doc.current_page = doc.hits[doc.active_hit].0.min(total - 1);
+                        doc.find_status = format!("{} of {}", doc.active_hit + 1, doc.hits.len());
+                        win.set_find_status(doc.find_status.clone().into());
                         sync_ui(&win, &st);
                     }
                 }
@@ -1371,14 +2003,21 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
                 if let Some(doc) = st.active_doc_mut() {
-                    if !doc.hits.is_empty() {
+                    if doc.invalidate_search_if_stale() {
+                        win.set_find_status("".into());
+                        sync_ui(&win, &st);
+                        return;
+                    }
+                    let total = doc.session.page_count();
+                    if !doc.hits.is_empty() && total > 0 {
                         doc.active_hit = if doc.active_hit == 0 {
                             doc.hits.len() - 1
                         } else {
                             doc.active_hit - 1
                         };
-                        doc.current_page = doc.hits[doc.active_hit].0;
-                        win.set_find_status(format!("{} of {}", doc.active_hit + 1, doc.hits.len()).into());
+                        doc.current_page = doc.hits[doc.active_hit].0.min(total - 1);
+                        doc.find_status = format!("{} of {}", doc.active_hit + 1, doc.hits.len());
+                        win.set_find_status(doc.find_status.clone().into());
                         sync_ui(&win, &st);
                     }
                 }
@@ -1571,10 +2210,31 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                 if let Some(doc) = st.active_doc() {
                     match split_every(doc.session.document(), n) {
                         Ok(parts) => {
+                            let mut written = 0usize;
+                            let mut failures = Vec::new();
                             for (i, bytes) in parts.iter().enumerate() {
-                                let _ = std::fs::write(dir.join(format!("split-{:03}.pdf", i + 1)), bytes);
+                                let out_path = dir.join(format!("split-{:03}.pdf", i + 1));
+                                match std::fs::write(&out_path, bytes) {
+                                    Ok(()) => written += 1,
+                                    Err(e) => failures.push(format!(
+                                        "{} ({e})",
+                                        out_path.file_name().unwrap_or_default().to_string_lossy()
+                                    )),
+                                }
                             }
-                            toast(&win, format!("Split into {} PDF file(s)", parts.len()), "ok");
+                            if failures.is_empty() {
+                                toast(&win, format!("Split into {written} PDF file(s)"), "ok");
+                            } else {
+                                toast(
+                                    &win,
+                                    format!(
+                                        "Split wrote {written}/{} PDF(s); failed: {}",
+                                        parts.len(),
+                                        failures.join(", ")
+                                    ),
+                                    "err",
+                                );
+                            }
                         }
                         Err(e) => toast(&win, format!("Split failed: {e}"), "err"),
                     }
@@ -1660,17 +2320,29 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_delete_bookmark(move |idx| {
             if let Some(win) = w.upgrade() {
+                if idx < 0 {
+                    return;
+                }
+                let target = idx as usize;
                 let mut st = c.borrow_mut();
                 let res = st.apply_edit(|d| {
-                    let refs: Vec<_> = acroforge_ops::collect_pages(d)?.into_iter().filter_map(|p| p.r).collect();
+                    let refs: Vec<_> = acroforge_ops::collect_pages(d)?
+                        .into_iter()
+                        .filter_map(|p| p.r)
+                        .collect();
                     let mut items = bookmarks::read(d, &refs);
-                    let target = idx.max(0) as usize;
-                    if target < items.len() {
-                        items.remove(target);
+                    let mut cur = 0usize;
+                    if !remove_flattened_bookmark(&mut items, target, &mut cur) {
+                        return Err(acroforge_cos::Error::Unsupported(
+                            "Selected bookmark no longer exists.".into(),
+                        ));
                     }
                     bookmarks::write(d, &items, &refs)
                 });
-                if res.is_ok() { sync_ui(&win, &st); }
+                match res {
+                    Ok(_) => sync_ui(&win, &st),
+                    Err(e) => toast(&win, e, "err"),
+                }
             }
         });
     }
@@ -1703,11 +2375,36 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
     }
     {
         let (w, c) = cb!(w, c);
+        win.on_form_field_draft_changed(move |name, val| {
+            if let Some(win) = w.upgrade() {
+                let mut st = c.borrow_mut();
+                let mut mark_dirty = false;
+                if let Some(doc) = st.active_doc_mut() {
+                    let was_dirty = doc.is_dirty();
+                    doc.pending_form_edits
+                        .insert(name.to_string(), val.to_string());
+                    mark_dirty = !was_dirty && doc.is_dirty();
+                }
+                if mark_dirty {
+                    win.set_file_modified(true);
+                    sync_tabs(&win, &st);
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
         win.on_update_form_field(move |name, val| {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
                 match st.apply_edit(|d| forms::set_field(d, name.as_str(), val.as_str())) {
-                    Ok(_) => { toast(&win, format!("Updated field '{name}'"), "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.pending_form_edits.remove(name.as_str());
+                        }
+                        toast(&win, format!("Updated field '{name}'"), "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1720,7 +2417,12 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                 let mut st = c.borrow_mut();
                 let v = if checked { "Yes" } else { "" };
                 match st.apply_edit(|d| forms::set_field(d, name.as_str(), v)) {
-                    Ok(_) => sync_ui(&win, &st),
+                    Ok(_) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.pending_form_edits.remove(name.as_str());
+                        }
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1731,8 +2433,20 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         win.on_flatten_form(move || {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
+                if let Some(doc_id) = st.active_doc().map(|d| d.id) {
+                    if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                        toast(&win, format!("Failed to flush form edits: {e}"), "err");
+                        return;
+                    }
+                }
                 match st.apply_edit(|d| forms::flatten(d)) {
-                    Ok(_) => { toast(&win, "Form flattened permanently", "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.pending_form_edits.clear();
+                        }
+                        toast(&win, "Form flattened permanently", "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1744,7 +2458,13 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
             if let Some(win) = w.upgrade() {
                 let mut st = c.borrow_mut();
                 match st.apply_edit(|d| reset_form(d)) {
-                    Ok(_) => { toast(&win, "Form fields reset", "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.pending_form_edits.clear();
+                        }
+                        toast(&win, "Form fields reset", "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1755,10 +2475,19 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         win.on_export_form_csv(move || {
             if let Some(win) = w.upgrade() {
                 let Some(path) = FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("form-data.csv").save_file() else { return };
-                let st = c.borrow();
+                let mut st = c.borrow_mut();
+                if let Some(doc_id) = st.active_doc().map(|d| d.id) {
+                    if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                        toast(&win, format!("Failed to flush form edits: {e}"), "err");
+                        return;
+                    }
+                }
                 if let Some(doc) = st.active_doc() {
                     match export_form_csv(doc.session.document()).and_then(|s| std::fs::write(&path, s).map_err(Into::into)) {
-                        Ok(_) => toast(&win, "Form data exported as CSV", "ok"),
+                        Ok(_) => {
+                            toast(&win, "Form data exported as CSV", "ok");
+                            sync_ui(&win, &st);
+                        }
                         Err(e) => toast(&win, format!("{e}"), "err"),
                     }
                 }
@@ -1770,10 +2499,19 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         win.on_export_form_xfdf(move || {
             if let Some(win) = w.upgrade() {
                 let Some(path) = FileDialog::new().add_filter("XFDF", &["xfdf"]).set_file_name("form-data.xfdf").save_file() else { return };
-                let st = c.borrow();
+                let mut st = c.borrow_mut();
+                if let Some(doc_id) = st.active_doc().map(|d| d.id) {
+                    if let Err(e) = flush_pending_form_edits_for_id(&mut st, doc_id) {
+                        toast(&win, format!("Failed to flush form edits: {e}"), "err");
+                        return;
+                    }
+                }
                 if let Some(doc) = st.active_doc() {
                     match export_form_xfdf(doc.session.document()).and_then(|s| std::fs::write(&path, s).map_err(Into::into)) {
-                        Ok(_) => toast(&win, "Form data exported as XFDF", "ok"),
+                        Ok(_) => {
+                            toast(&win, "Form data exported as XFDF", "ok");
+                            sync_ui(&win, &st);
+                        }
                         Err(e) => toast(&win, format!("{e}"), "err"),
                     }
                 }
@@ -1797,7 +2535,13 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                     Ok(b)
                 });
                 match res {
-                    Ok(_) => { toast(&win, format!("Imported {count} field value(s)"), "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.pending_form_edits.clear();
+                        }
+                        toast(&win, format!("Imported {count} field value(s)"), "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1842,19 +2586,25 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_save_metadata(move || {
             if let Some(win) = w.upgrade() {
-                let meta = Metadata {
-                    title: win.get_meta_title().to_string(),
-                    author: win.get_meta_author().to_string(),
-                    subject: win.get_meta_subject().to_string(),
-                    keywords: win.get_meta_keywords().to_string(),
-                    creator: win.get_meta_creator().to_string(),
-                    producer: "AcroForge — Tervixa Forge".into(),
-                    mod_date: acroforge_doc::metadata::now_pdf_date(),
-                    ..Default::default()
-                };
+                let title = win.get_meta_title().to_string();
+                let author = win.get_meta_author().to_string();
+                let subject = win.get_meta_subject().to_string();
+                let keywords = win.get_meta_keywords().to_string();
                 let mut st = c.borrow_mut();
-                match st.apply_edit(|d| metadata::write(d, &meta)) {
-                    Ok(_) => { toast(&win, "Document metadata saved", "ok"); sync_ui(&win, &st); }
+                match st.apply_edit(|d| {
+                    let mut meta = metadata::read(d);
+                    meta.title = title;
+                    meta.author = author;
+                    meta.subject = subject;
+                    meta.keywords = keywords;
+                    meta.mod_date = acroforge_doc::metadata::now_pdf_date();
+                    metadata::write(d, &meta)
+                }) {
+                    Ok(_) => {
+                        st.ui_cache.borrow_mut().force_meta_refresh = true;
+                        toast(&win, "Document metadata saved", "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1889,13 +2639,19 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                     let Some(doc) = st.active_doc_mut() else { return };
                     match protect(doc.session.document(), &user_pw, &owner_pw, perms, strength) {
                         Ok(bytes) => {
-                            if reopen_pw.is_empty() {
+                            let r = if reopen_pw.is_empty() {
                                 doc.password = None;
                                 doc.session.install(bytes).map_err(|e| e.to_string())
                             } else {
                                 doc.password = Some(reopen_pw.as_bytes().to_vec());
                                 doc.session.install_encrypted(bytes, reopen_pw.as_bytes()).map_err(|e| e.to_string())
+                            };
+                            if r.is_ok() {
+                                doc.clamp_current_page();
+                                doc.signatures = verify_signatures(doc.session.document());
+                                doc.invalidate_search_if_stale();
                             }
+                            r
                         }
                         Err(e) => Err(e.to_string()),
                     }
@@ -1914,13 +2670,17 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                 let mut st = c.borrow_mut();
                 if let Some(doc) = st.active_doc_mut() {
                     match remove_protection(doc.session.document()) {
-                        Ok(bytes) => {
-                            doc.password = None;
-                            if doc.session.install(bytes).is_ok() {
+                        Ok(bytes) => match doc.session.install(bytes) {
+                            Ok(()) => {
+                                doc.password = None;
+                                doc.clamp_current_page();
+                                doc.signatures = verify_signatures(doc.session.document());
+                                doc.invalidate_search_if_stale();
                                 toast(&win, "Protection removed", "ok");
                                 sync_ui(&win, &st);
                             }
-                        }
+                            Err(e) => toast(&win, format!("Remove protection failed: {e}"), "err"),
+                        },
                         Err(e) => toast(&win, format!("{e}"), "err"),
                     }
                 }
@@ -1940,7 +2700,13 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                     Ok(b)
                 });
                 match res {
-                    Ok(_) => { toast(&win, format!("Permanently redacted {count} area(s)"), "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if scrub {
+                            st.ui_cache.borrow_mut().force_meta_refresh = true;
+                        }
+                        toast(&win, format!("Permanently redacted {count} area(s)"), "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -1961,7 +2727,13 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                     Ok(b)
                 });
                 match res {
-                    Ok(_) => { toast(&win, format!("Redacted {count} match(es) permanently"), "ok"); sync_ui(&win, &st); }
+                    Ok(_) => {
+                        if scrub {
+                            st.ui_cache.borrow_mut().force_meta_refresh = true;
+                        }
+                        toast(&win, format!("Redacted {count} match(es) permanently"), "ok");
+                        sync_ui(&win, &st);
+                    }
                     Err(e) => toast(&win, e, "err"),
                 }
             }
@@ -2000,11 +2772,49 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                 let mut st = c.borrow_mut();
                 if let Some(doc) = st.active_doc_mut() {
                     doc.signatures = verify_signatures(doc.session.document());
-                    let n = doc.signatures.len();
-                    let ok = doc.signatures.iter().filter(|s| s.valid).count();
+                    let trusted = doc
+                        .signatures
+                        .iter()
+                        .filter(|s| s.status == SignatureStatus::Trusted && s.covers_full_file)
+                        .count();
+                    let untrusted = doc
+                        .signatures
+                        .iter()
+                        .filter(|s| s.status == SignatureStatus::IntegrityOnlyUntrusted)
+                        .count();
+                    let seals = doc
+                        .signatures
+                        .iter()
+                        .filter(|s| s.status == SignatureStatus::UnkeyedIntegritySeal)
+                        .count();
+                    let invalid = doc
+                        .signatures
+                        .iter()
+                        .filter(|s| {
+                            matches!(s.status, SignatureStatus::Invalid | SignatureStatus::Unsigned)
+                        })
+                        .count();
+                    let partial = doc
+                        .signatures
+                        .iter()
+                        .filter(|s| !s.covers_full_file)
+                        .count();
+                    let mut msg = format!(
+                        "Signatures: {trusted} trusted, {untrusted} untrusted, {seals} SHA-256 seal(s), {invalid} invalid"
+                    );
+                    if partial > 0 {
+                        msg.push_str(&format!(", {partial} partial-range"));
+                    }
+                    let kind = if invalid > 0 {
+                        "err"
+                    } else if untrusted == 0 && seals == 0 && partial == 0 && trusted > 0 {
+                        "ok"
+                    } else {
+                        "warn"
+                    };
                     win.set_right_panel_open(true);
                     win.set_right_tab(5);
-                    toast(&win, format!("Verified {ok}/{n} signature(s) valid"), if ok == n { "ok" } else { "warn" });
+                    toast(&win, msg, kind);
                     sync_ui(&win, &st);
                 }
             }
@@ -2040,6 +2850,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                         if let Some(doc) = st.active_doc_mut() {
                             doc.audit = accessibility_check(doc.session.document());
                         }
+                        st.ui_cache.borrow_mut().force_meta_refresh = true;
                         win.set_right_panel_open(true);
                         win.set_right_tab(7);
                         toast(&win, "Auto-tagged PDF structure & language", "ok");
@@ -2332,8 +3143,29 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                         Some(st.apply_edit(|d| create_checkbox(d, idx, &name, [x0, y0, x0 + 18.0, y0 + 18.0], false)).map(|_| "Added checkbox field"))
                     }
                     "crop" => {
-                        let r = [x0, (ph - y1).max(0.0), x0 + dx, (ph - y0).min(ph)];
-                        Some(st.apply_edit(|d| crop_page(d, idx, r)).map(|_| "Cropped page"))
+                        let d0 = (sx as f64 * pw, sy as f64 * ph);
+                        let d1 = (nx as f64 * pw, ny as f64 * ph);
+                        Some(st.apply_edit(|d| {
+                            let nodes = acroforge_ops::collect_pages(d)?;
+                            let node = nodes.get(idx).ok_or_else(|| {
+                                acroforge_cos::Error::Unsupported(format!(
+                                    "page {idx} is out of range"
+                                ))
+                            })?;
+                            let (ux0, uy0) = acroforge_ops::display_to_user(node, d0.0, d0.1);
+                            let (ux1, uy1) = acroforge_ops::display_to_user(node, d1.0, d1.1);
+                            let cb = node.crop_box();
+                            let x_lo = ux0.min(ux1).clamp(cb[0], cb[2]);
+                            let x_hi = ux0.max(ux1).clamp(cb[0], cb[2]);
+                            let y_lo = uy0.min(uy1).clamp(cb[1], cb[3]);
+                            let y_hi = uy0.max(uy1).clamp(cb[1], cb[3]);
+                            if (x_hi - x_lo) < 1.0 || (y_hi - y_lo) < 1.0 {
+                                return Err(acroforge_cos::Error::Unsupported(
+                                    "Crop area is too small.".into(),
+                                ));
+                            }
+                            crop_page(d, idx, [x_lo, y_lo, x_hi, y_hi])
+                        }).map(|_| "Cropped page"))
                     }
                     "measure" => {
                         let u = unit_from_idx(win.get_measure_unit_idx());
@@ -2383,14 +3215,32 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         let (w, c) = cb!(w, c);
         win.on_copy_all_text(move || {
             if let Some(win) = w.upgrade() {
-                let st = c.borrow();
-                let Some(doc) = st.active_doc() else { return };
-                match doc.session.all_text() {
-                    Ok(text) => match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
-                        Ok(_) => toast(&win, "Copied all PDF text to clipboard", "ok"),
-                        Err(e) => toast(&win, format!("Clipboard error: {e}"), "err"),
+                let mut st = c.borrow_mut();
+                let text = match st.active_doc() {
+                    Some(doc) => match doc.session.all_text() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            toast(&win, format!("Extract failed: {e}"), "err");
+                            return;
+                        }
                     },
-                    Err(e) => toast(&win, format!("Extract failed: {e}"), "err"),
+                    None => return,
+                };
+                if st.clipboard.is_none() {
+                    match arboard::Clipboard::new() {
+                        Ok(cb) => st.clipboard = Some(cb),
+                        Err(e) => {
+                            toast(&win, format!("Clipboard error: {e}"), "err");
+                            return;
+                        }
+                    }
+                }
+                match st.clipboard.as_mut().unwrap().set_text(text) {
+                    Ok(_) => toast(&win, "Copied all PDF text to clipboard", "ok"),
+                    Err(e) => {
+                        st.clipboard = None;
+                        toast(&win, format!("Clipboard error: {e}"), "err");
+                    }
                 }
             }
         });
@@ -2476,23 +3326,31 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                 let range = win.get_print_range().to_string();
                 let gray = win.get_print_grayscale();
                 let marks = win.get_print_marks();
-                let st = c.borrow();
-                let Some(doc) = st.active_doc() else { return };
-                match prepare_print_pdf(doc.session.document(), &range, gray, marks) {
+                let prepared = {
+                    let st = c.borrow();
+                    let Some(doc) = st.active_doc() else { return };
+                    prepare_print_pdf(doc.session.document(), &range, gray, marks)
+                };
+                match prepared {
                     Ok(bytes) => {
-                        let tmp = std::env::temp_dir().join("acroforge-print-job.pdf");
-                        if let Ok(()) = std::fs::write(&tmp, &bytes) {
-                            #[cfg(target_os = "windows")]
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &tmp.to_string_lossy()])
-                                .spawn();
-                            #[cfg(target_os = "macos")]
-                            let _ = std::process::Command::new("open").arg(&tmp).spawn();
-                            #[cfg(target_os = "linux")]
-                            let _ = std::process::Command::new("xdg-open").arg(&tmp).spawn();
-                            win.set_show_print_modal(false);
-                            toast(&win, "Print-ready PDF opened in system print viewer", "ok");
+                        let seq = PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let pid = std::process::id();
+                        let tmp = std::env::temp_dir()
+                            .join(format!("acroforge-print-job-{pid}-{stamp}-{seq}.pdf"));
+                        if let Err(e) = std::fs::write(&tmp, &bytes) {
+                            toast(&win, format!("Could not write print PDF: {e}"), "err");
+                            return;
                         }
+                        if let Err(e) = open_in_system_viewer(&tmp) {
+                            toast(&win, format!("Could not open print viewer: {e}"), "err");
+                            return;
+                        }
+                        win.set_show_print_modal(false);
+                        toast(&win, "Print-ready PDF opened in system print viewer", "ok");
                     }
                     Err(e) => toast(&win, format!("Print prep failed: {e}"), "err"),
                 }
@@ -2504,7 +3362,14 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         win.on_run_ocr(move || {
             if let Some(win) = w.upgrade() {
                 let Some(img) = FileDialog::new().add_filter("Scanned Image", &["png", "jpg", "jpeg", "tiff", "tif", "bmp"]).pick_file() else { return };
-                let out_base = std::env::temp_dir().join("acroforge-ocr-output");
+                let seq = OCR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let pid = std::process::id();
+                let out_base = std::env::temp_dir()
+                    .join(format!("acroforge-ocr-output-{pid}-{stamp}-{seq}"));
                 match ocr_image_to_pdf(&img, &out_base, "eng") {
                     Ok(pdf_path) => open_path(&win, &mut c.borrow_mut(), PathBuf::from(pdf_path), None),
                     Err(e) => toast(&win, format!("{e}"), "warn"),
@@ -2514,12 +3379,35 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     {
+        let (w, c) = cb!(w, c);
+        win.window().on_close_requested(move || {
+            let Some(win) = w.upgrade() else {
+                return CloseRequestResponse::HideWindow;
+            };
+            let dirty_ids: Vec<i32> = c
+                .borrow()
+                .docs
+                .iter()
+                .filter(|d| d.is_dirty())
+                .map(|d| d.id)
+                .collect();
+            for doc_id in dirty_ids {
+                if !resolve_dirty_doc_by_id(&win, &c, doc_id) {
+                    sync_ui(&win, &c.borrow());
+                    return CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            CloseRequestResponse::HideWindow
+        });
+    }
+
+    {
         let w = win.as_weak();
         let c = ctrl.clone();
         slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
             if let Some(win) = w.upgrade() {
                 apply_windows_titlebar_theme(win.global::<Theme>().get_dark_mode());
-                let mut st = c.borrow_mut();
+                let Ok(mut st) = c.try_borrow_mut() else { return };
                 if let Some((pw, ph)) = st
                     .active_doc()
                     .and_then(|d| d.session.page_size(d.current_page))

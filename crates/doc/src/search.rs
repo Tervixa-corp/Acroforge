@@ -72,18 +72,25 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, u
     }
 
     // Case-insensitive: lower-case a copy and remember where each lowered
-    // stretch came from, so offsets still index the original.
+    // stretch came from, so offsets still index the original. Fold final Greek
+    // sigma (ς) to medial sigma (σ) on both sides so "ΟΣ" matches both "ΟΣ"
+    // and "ος" consistently with per-character lowercasing.
     let mut lowered = String::with_capacity(text.len());
     let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(text.len());
     for (i, ch) in text.char_indices() {
         offsets.push((lowered.len(), i));
-        for lc in ch.to_lowercase() {
+        for lc in fold_case_char(ch) {
             lowered.push(lc);
         }
     }
     offsets.push((lowered.len(), text.len()));
 
-    let want = needle.to_lowercase();
+    let mut want = String::with_capacity(needle.len());
+    for ch in needle.chars() {
+        for lc in fold_case_char(ch) {
+            want.push(lc);
+        }
+    }
     lowered
         .match_indices(&want)
         .map(|(i, m)| {
@@ -96,6 +103,11 @@ pub fn find_all(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, u
         })
         .flatten()
         .collect()
+}
+
+fn fold_case_char(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase()
+        .map(|lc| if lc == '\u{03C2}' { '\u{03C3}' } else { lc })
 }
 
 fn map_back(text: &str, offsets: &[(usize, usize)], pos: usize) -> usize {
@@ -200,5 +212,22 @@ mod tests {
         let hits = search(&session, "acroforge", false).unwrap();
         assert!(!hits.is_empty(), "the generated page says AcroForge");
         assert_eq!(hits[0].page, 0);
+    }
+
+    #[test]
+    fn case_insensitive_greek_final_sigma_matches() {
+        let upper = "ΛΟΓΟΣ";
+        let lower = "λόγος";
+        let hits_u = find_all(upper, "ΟΣ", false);
+        assert_eq!(hits_u.len(), 1);
+        assert_eq!(&upper[hits_u[0].0..hits_u[0].1], "ΟΣ");
+
+        let hits_l = find_all(lower, "ΟΣ", false);
+        assert_eq!(hits_l.len(), 1);
+        assert_eq!(&lower[hits_l[0].0..hits_l[0].1], "ος");
+
+        let hits_rev = find_all(upper, "ος", false);
+        assert_eq!(hits_rev.len(), 1);
+        assert_eq!(&upper[hits_rev[0].0..hits_rev[0].1], "ΟΣ");
     }
 }

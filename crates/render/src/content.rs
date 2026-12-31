@@ -34,11 +34,29 @@ pub struct TextItem {
 impl TextItem {
     /// Approximate bounding box `[x0, y0, x1, y1]` in display space (`y` grows downward).
     pub fn bbox(&self) -> [f64; 4] {
-        let x0 = self.x.min(self.end_x);
-        let x1 = self.x.max(self.end_x);
+        let dx = self.end_x - self.x;
+        let dy = self.end_y - self.y;
+        let len = dx.hypot(dy);
+        // Display space has y growing downward; rotating baseline direction
+        // `(ux, uy)` by -90 deg yields the ascender direction `(uy, -ux)`.
+        let (up_x, up_y) = if len > 1e-6 {
+            (dy / len, -dx / len)
+        } else {
+            (0.0, -1.0)
+        };
         let descender = self.size * 0.22;
         let ascender = self.size * 0.78;
-        [x0, self.y - ascender, x1.max(x0 + 0.1), self.y + descender]
+        let corners = [
+            (self.x + up_x * ascender, self.y + up_y * ascender),
+            (self.end_x + up_x * ascender, self.end_y + up_y * ascender),
+            (self.end_x - up_x * descender, self.end_y - up_y * descender),
+            (self.x - up_x * descender, self.y - up_y * descender),
+        ];
+        let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        [min_x, min_y, max_x.max(min_x + 0.1), max_y.max(min_y + 0.1)]
     }
 }
 
@@ -162,17 +180,25 @@ fn name_of(obj: Option<&Object>) -> String {
     obj.and_then(|o| o.as_name()).map(|s| s.to_string()).unwrap_or_default()
 }
 
+const MAX_GSTATE_DEPTH: usize = 256;
+const MAX_CLIP_STACK_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COLORSPACE_DEPTH: usize = 8;
+
 /// The interpreter state machine.
 pub struct Interpreter<'a> {
     doc: &'a Document,
     canvas: Canvas,
     resources: Object,
     gs: GState,
-    stack: Vec<(GState, Option<tiny_skia::Mask>)>,
+    stack: Vec<(GState, Option<Arc<tiny_skia::Mask>>, usize)>,
+    stack_overflow: usize,
+    clip_stack_bytes: usize,
     path: Path,
     cur: (f64, f64),
     sub_start: (f64, f64),
     pending_clip: Option<bool>,
+    text_clip_active: bool,
+    text_clip_path: Path,
     tm: Matrix,
     tlm: Matrix,
     fonts: HashMap<String, Option<Arc<FontHandle>>>,
@@ -201,10 +227,14 @@ impl<'a> Interpreter<'a> {
             resources,
             gs,
             stack: Vec::new(),
+            stack_overflow: 0,
+            clip_stack_bytes: 0,
             path: Path::new(),
             cur: (0.0, 0.0),
             sub_start: (0.0, 0.0),
             pending_clip: None,
+            text_clip_active: false,
+            text_clip_path: Path::new(),
             tm: Matrix::identity(),
             tlm: Matrix::identity(),
             fonts: HashMap::new(),
@@ -232,7 +262,7 @@ impl<'a> Interpreter<'a> {
         let dict = self.resources_dict()?;
         let cat = dict.get(category).map(|o| self.doc.resolve(o))?;
         let cat = cat.as_dict()?;
-        cat.get(name).map(|o| o.clone())
+        cat.get(name).map(|o| self.doc.resolve(o))
     }
 
     pub fn run(&mut self, content: &[u8]) -> Result<()> {
@@ -285,10 +315,38 @@ impl<'a> Interpreter<'a> {
         match op {
             // Graphics state
             "q" => {
-                self.stack.push((self.gs.clone(), self.canvas.clip_snapshot()));
+                if self.stack.len() >= MAX_GSTATE_DEPTH {
+                    self.stack_overflow += 1;
+                } else {
+                    let clip = self.canvas.clip_snapshot();
+                    let added = match clip.as_ref() {
+                        Some(m) => {
+                            let already_tracked = self.stack.iter().any(|(_, prev, _)| {
+                                prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, m))
+                            });
+                            if already_tracked {
+                                0
+                            } else {
+                                m.width() as usize * m.height() as usize
+                            }
+                        }
+                        None => 0,
+                    };
+                    if added > 0
+                        && self.clip_stack_bytes.saturating_add(added) > MAX_CLIP_STACK_BYTES
+                    {
+                        self.ops_budget = 0;
+                        return;
+                    }
+                    self.clip_stack_bytes = self.clip_stack_bytes.saturating_add(added);
+                    self.stack.push((self.gs.clone(), clip, added));
+                }
             }
             "Q" => {
-                if let Some((gs, clip)) = self.stack.pop() {
+                if self.stack_overflow > 0 {
+                    self.stack_overflow -= 1;
+                } else if let Some((gs, clip, added)) = self.stack.pop() {
+                    self.clip_stack_bytes = self.clip_stack_bytes.saturating_sub(added);
                     self.gs = gs;
                     self.canvas.set_clip(clip);
                 }
@@ -488,8 +546,16 @@ impl<'a> Interpreter<'a> {
             "BT" => {
                 self.tm = Matrix::identity();
                 self.tlm = Matrix::identity();
+                self.text_clip_active = false;
+                self.text_clip_path = Path::new();
             }
-            "ET" => {}
+            "ET" => {
+                if self.paint && (self.text_clip_active || matches!(self.gs.render_mode, 4..=7)) {
+                    self.canvas.intersect_clip(&self.text_clip_path, false);
+                }
+                self.text_clip_active = false;
+                self.text_clip_path = Path::new();
+            }
             "Tc" => self.gs.char_space = num(ops, 0),
             "Tw" => self.gs.word_space = num(ops, 0),
             "Tz" => self.gs.h_scale = num(ops, 0) / 100.0,
@@ -604,13 +670,31 @@ impl<'a> Interpreter<'a> {
         if let Some(v) = d.get("ML").and_then(|o| o.as_f64()) {
             self.gs.style.miter = v as f32;
         }
-        if let Some(Object::Array(a)) = d.get("D") {
-            let arr: Vec<f32> = a
-                .iter()
-                .filter_map(|o| doc_f64(o))
-                .map(|v| v as f32)
-                .collect();
-            self.gs.style.dash = if arr.is_empty() { None } else { Some((arr, 0.0)) };
+        if let Some(d_obj) = d.get("D").map(|o| self.doc.resolve(o)) {
+            if let Some(a) = d_obj.as_array() {
+                let arr: Vec<f32> = a
+                    .first()
+                    .map(|o| self.doc.resolve(o))
+                    .and_then(|o| {
+                        o.as_array().map(|inner| {
+                            inner
+                                .iter()
+                                .map(|v| self.doc.resolve(v).as_f64().unwrap_or(0.0) as f32)
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+                let phase = a
+                    .get(1)
+                    .map(|o| self.doc.resolve(o))
+                    .and_then(|o| o.as_f64())
+                    .unwrap_or(0.0) as f32;
+                self.gs.style.dash = if arr.is_empty() {
+                    None
+                } else {
+                    Some((arr, phase))
+                };
+            }
         }
         if let Some(v) = d.get("ca").and_then(|o| o.as_f64()) {
             self.gs.fill_alpha = v as f32;
@@ -633,7 +717,15 @@ impl<'a> Interpreter<'a> {
     }
 
     fn colorspace_from(&self, obj: &Object) -> ColorSpace {
-        match obj {
+        self.colorspace_from_inner(obj, 0)
+    }
+
+    fn colorspace_from_inner(&self, obj: &Object, depth: usize) -> ColorSpace {
+        if depth > MAX_COLORSPACE_DEPTH {
+            return ColorSpace::DeviceGray;
+        }
+        let resolved = self.doc.resolve(obj);
+        match resolved {
             Object::Name(n) => match n.0.as_str() {
                 "DeviceGray" | "G" | "CalGray" => ColorSpace::DeviceGray,
                 "DeviceCMYK" | "CMYK" => ColorSpace::DeviceCmyk,
@@ -657,7 +749,7 @@ impl<'a> Interpreter<'a> {
                     "Indexed" | "I" => {
                         let base = items
                             .get(1)
-                            .map(|o| self.colorspace_from(&o.clone()))
+                            .map(|o| self.colorspace_from_inner(o, depth + 1))
                             .unwrap_or(ColorSpace::DeviceRgb);
                         let hival = items
                             .get(2)
@@ -707,36 +799,40 @@ impl<'a> Interpreter<'a> {
         self.gs.ctm.apply(x, y)
     }
 
+    fn scaled_stroke_style(&self) -> StrokeStyle {
+        let mut style = self.gs.style.clone();
+        // Line width and dash intervals are defined in user space.
+        let s = self.gs.ctm.scale_factor() as f32;
+        style.width *= s;
+        if let Some((ref mut arr, ref mut phase)) = style.dash {
+            for v in arr.iter_mut() {
+                *v *= s;
+            }
+            *phase *= s;
+        }
+        style
+    }
+
     fn paint_path(&mut self, stroke: bool, fill: bool, _close: bool, even_odd: bool) {
         let clip = self.pending_clip.take();
-        if let Some(eo) = clip {
-            if !self.path.is_empty() {
-                if self.paint {
-                    self.canvas.intersect_clip(&self.path, eo);
-                }
-            }
-        }
         if self.paint && !self.path.is_empty() {
             if fill {
                 self.canvas
                     .fill(&self.path, self.gs.fill.with_alpha(self.gs.fill_alpha), even_odd);
             }
             if stroke {
-                let mut style = self.gs.style.clone();
-                // Line width is in user space, so scale it to the device.
-                style.width *= self.gs.ctm.scale_factor() as f32;
-                if let Some((ref mut arr, ref mut phase)) = style.dash {
-                    let s = self.gs.ctm.scale_factor() as f32;
-                    for v in arr.iter_mut() {
-                        *v *= s;
-                    }
-                    *phase *= s;
-                }
+                let style = self.scaled_stroke_style();
                 self.canvas.stroke(
                     &self.path,
                     self.gs.stroke.with_alpha(self.gs.stroke_alpha),
                     &style,
                 );
+            }
+        }
+        // Pending clips apply after painting; an empty path yields an empty clip.
+        if let Some(eo) = clip {
+            if self.paint {
+                self.canvas.intersect_clip(&self.path, eo);
             }
         }
         self.path = Path::new();
@@ -774,14 +870,16 @@ impl<'a> Interpreter<'a> {
             }
 
             if self.paint {
+                if matches!(self.gs.render_mode, 4..=7) {
+                    self.text_clip_active = true;
+                }
                 self.draw_glyph(&font, code, fs, hs);
             } else if let Some(txt) = Some(font.text_of(code)).filter(|s| !s.is_empty()) {
-                let m = Matrix::identity()
-                    .then(&self.tm)
-                    .then(&self.gs.ctm);
+                let m = self.tm.then(&self.gs.ctm);
                 let (x, y) = m.apply(0.0, self.gs.rise);
                 let (dx, dy) = m.apply_vector(advance, 0.0);
-                let size = (fs * self.gs.ctm.scale_factor()).abs();
+                let (ax, ay) = m.apply_vector(0.0, fs);
+                let size = ax.hypot(ay);
                 self.text_items.push(TextItem {
                     x,
                     y,
@@ -815,13 +913,16 @@ impl<'a> Interpreter<'a> {
         .then(&self.gs.ctm);
 
         let device = outline.transform(&glyph_to_device);
+        if matches!(self.gs.render_mode, 4..=7) {
+            self.text_clip_active = true;
+            self.text_clip_path.segs.extend_from_slice(&device.segs);
+        }
         match self.gs.render_mode {
             0 | 2 | 4 | 6 => {
                 self.canvas
                     .fill_glyph(&device, self.gs.fill.with_alpha(self.gs.fill_alpha));
-                if self.gs.render_mode == 2 {
-                    let mut style = self.gs.style.clone();
-                    style.width = (fs * 0.03 * self.gs.ctm.scale_factor()).max(0.2) as f32;
+                if matches!(self.gs.render_mode, 2 | 6) {
+                    let style = self.scaled_stroke_style();
                     self.canvas.stroke(
                         &device,
                         self.gs.stroke.with_alpha(self.gs.stroke_alpha),
@@ -830,8 +931,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             1 | 5 => {
-                let mut style = self.gs.style.clone();
-                style.width = (fs * 0.03 * self.gs.ctm.scale_factor()).max(0.2) as f32;
+                let style = self.scaled_stroke_style();
                 self.canvas.stroke(
                     &device,
                     self.gs.stroke.with_alpha(self.gs.stroke_alpha),
@@ -862,7 +962,12 @@ impl<'a> Interpreter<'a> {
                     return;
                 }
                 let img = match decode_image(self.doc, &stream) {
-                    Ok(i) => i,
+                    Ok(mut i) => {
+                        if self.is_image_mask(&stream.dict) {
+                            tint_stencil(&mut i.rgba, self.gs.fill);
+                        }
+                        i
+                    }
                     Err(_) => {
                         // Keep the layout: draw a light placeholder.
                         crate::image::DecodedImage::placeholder(4, 4)
@@ -882,8 +987,16 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn is_image_mask(&self, dict: &Dict) -> bool {
+        dict.get("ImageMask")
+            .or_else(|| dict.get("IM"))
+            .map(|o| self.doc.resolve(o))
+            .and_then(|o| o.as_bool())
+            .unwrap_or(false)
+    }
+
     fn form_xobject(&mut self, stream: &Stream) {
-        if self.depth > 12 {
+        if self.depth > 12 || self.ops_budget == 0 {
             return;
         }
         let Ok(content) = decode_stream(stream) else {
@@ -958,9 +1071,11 @@ impl<'a> Interpreter<'a> {
         sub.gs = self.gs.clone();
         sub.gs.ctm = self.gs.ctm;
         sub.depth = self.depth + 1;
-        sub.canvas.set_clip(saved_clip.clone());
+        sub.ops_budget = self.ops_budget;
+        sub.clip_stack_bytes = self.clip_stack_bytes;
         let result = sub.run(&content);
         let _ = result;
+        self.ops_budget = sub.ops_budget;
         self.text_items.append(&mut sub.text_items);
         self.canvas = sub.canvas;
 
@@ -1011,7 +1126,10 @@ impl<'a> Interpreter<'a> {
             return Ok(());
         }
         let stream = Stream::new(dict, raw);
-        if let Ok(img) = decode_image(self.doc, &stream) {
+        if let Ok(mut img) = decode_image(self.doc, &stream) {
+            if self.is_image_mask(&stream.dict) {
+                tint_stencil(&mut img.rgba, self.gs.fill);
+            }
             self.canvas.draw_image(
                 &img.rgba,
                 img.width,
@@ -1025,6 +1143,158 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-fn doc_f64(o: &Object) -> Option<f64> {
-    o.as_f64()
+fn tint_stencil(rgba: &mut [u8], color: Color) {
+    let [r, g, b, _] = color.to_rgba8();
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = r;
+        px[1] = g;
+        px[2] = b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_doc() -> Document {
+        let mut b = acroforge_cos::PdfBuilder::new();
+        let pages = b.add(Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(Vec::new())),
+            ("Count", Object::Int(0)),
+        ]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages)),
+        ]));
+        b.root = Some(root);
+        Document::from_bytes(b.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn rotated_text_item_bbox_has_vertical_extent() {
+        let item = TextItem {
+            x: 50.0,
+            y: 10.0,
+            end_x: 50.0,
+            end_y: 22.0,
+            size: 10.0,
+            text: "A".into(),
+        };
+        let b = item.bbox();
+        assert!((b[2] - b[0] - 10.0).abs() < 1e-6);
+        assert!((b[3] - b[1] - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pending_empty_clip_blocks_subsequent_fill() {
+        let doc = empty_doc();
+        let canvas = Canvas::new(20, 20).unwrap();
+        let mut interp = Interpreter::new(&doc, canvas, Object::Null, Matrix::identity(), true);
+        interp.canvas.fill_background(Color::WHITE);
+        interp.run(b"W n 0 0 0 rg 0 0 20 20 re f").unwrap();
+        let px = interp.finish_canvas().pixel(10, 10);
+        assert_eq!(px, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn pending_clip_applies_after_stroke() {
+        let doc = empty_doc();
+        let canvas = Canvas::new(80, 80).unwrap();
+        let mut interp = Interpreter::new(&doc, canvas, Object::Null, Matrix::identity(), true);
+        interp.canvas.fill_background(Color::WHITE);
+        interp
+            .run(b"10 w 0 0 0 RG 20 20 40 40 re W S")
+            .unwrap();
+        // Outer half of the 10-unit stroke at x=17, y=40 must remain visible.
+        let px = interp.finish_canvas().pixel(17, 40);
+        assert_eq!(px, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn indirect_extgstate_dash_and_indexed_base_resolve() {
+        let mut b = acroforge_cos::PdfBuilder::new();
+        let gs1 = b.add(Object::dict([
+            (
+                "D",
+                Object::Array(vec![
+                    Object::Array(vec![Object::Int(3), Object::Int(2)]),
+                    Object::Int(1),
+                ]),
+            ),
+            ("ca", Object::Real(0.5)),
+        ]));
+        let rgb = b.add(Object::name("DeviceRGB"));
+        let cs1 = b.add(Object::Array(vec![
+            Object::name("Indexed"),
+            Object::Ref(rgb),
+            Object::Int(1),
+            Object::Str(vec![255, 0, 0, 0, 0, 255]),
+        ]));
+        let res = Object::dict([
+            ("ExtGState", Object::dict([("GS1", Object::Ref(gs1))])),
+            ("ColorSpace", Object::dict([("CS1", Object::Ref(cs1))])),
+        ]);
+        let pages = b.add(Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(Vec::new())),
+            ("Count", Object::Int(0)),
+        ]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages)),
+        ]));
+        b.root = Some(root);
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let canvas = Canvas::new(10, 10).unwrap();
+        let mut interp = Interpreter::new(&doc, canvas, res, Matrix::identity(), true);
+        interp.run(b"/GS1 gs /CS1 cs 1 sc").unwrap();
+        assert_eq!(interp.gs.style.dash, Some((vec![3.0, 2.0], 1.0)));
+        assert!((interp.gs.fill_alpha - 0.5).abs() < 1e-6);
+        assert_eq!(interp.gs.fill.to_rgba8(), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn form_keeps_bbox_clip_and_shares_ops_budget() {
+        let mut b = acroforge_cos::PdfBuilder::new();
+        let form = b.add(Object::Stream(Stream::new(
+            Object::dict([
+                ("Subtype", Object::name("Form")),
+                (
+                    "BBox",
+                    Object::Array(vec![
+                        Object::Int(0),
+                        Object::Int(0),
+                        Object::Int(10),
+                        Object::Int(10),
+                    ]),
+                ),
+            ])
+            .as_dict()
+            .unwrap()
+            .clone(),
+            b"0 0 0 rg 0 0 40 40 re f".to_vec(),
+        )));
+        let res = Object::dict([("XObject", Object::dict([("Fm1", Object::Ref(form))]))]);
+        let pages = b.add(Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(Vec::new())),
+            ("Count", Object::Int(0)),
+        ]));
+        let root = b.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(pages)),
+        ]));
+        b.root = Some(root);
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        let canvas = Canvas::new(40, 40).unwrap();
+        let mut interp = Interpreter::new(&doc, canvas, res, Matrix::identity(), true);
+        interp.canvas.fill_background(Color::WHITE);
+        let start_budget = interp.ops_budget;
+        interp.run(b"/Fm1 Do").unwrap();
+        assert!(interp.ops_budget < start_budget - 5);
+        let out = interp.finish_canvas();
+        assert_eq!(out.pixel(5, 5), [0, 0, 0, 255]);
+        assert_eq!(out.pixel(25, 25), [255, 255, 255, 255]);
+    }
 }

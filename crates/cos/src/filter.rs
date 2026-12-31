@@ -63,33 +63,64 @@ pub struct DecodeParms {
     pub early_change: Option<i64>,
 }
 
+/// Maximum bytes produced when inflating a single Flate stream (128 MiB).
+const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum single row width accepted by PNG/TIFF predictors (16 MiB).
+const MAX_PREDICTOR_ROW_BYTES: usize = 16 * 1024 * 1024;
+
 impl DecodeParms {
-    fn normalized(&self) -> (usize, usize, usize) {
-        let colors = if self.colors > 0 { self.colors as usize } else { 1 };
-        let bpc = if self.bits_per_component > 0 {
-            self.bits_per_component as usize
-        } else {
-            8
+    fn normalized(&self) -> Result<(usize, usize, usize)> {
+        let to_pos = |v: i64, default: usize, label: &str| -> Result<usize> {
+            if v <= 0 {
+                Ok(default)
+            } else {
+                usize::try_from(v)
+                    .map_err(|_| Error::Filter(format!("predictor {label} out of range")))
+            }
         };
-        let columns = if self.columns > 0 { self.columns as usize } else { 1 };
-        (colors, bpc, columns)
+        Ok((
+            to_pos(self.colors, 1, "Colors")?,
+            to_pos(self.bits_per_component, 8, "BitsPerComponent")?,
+            to_pos(self.columns, 1, "Columns")?,
+        ))
     }
 }
 
 fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     // Tolerate trailing garbage and truncated streams, which are common in the
-    // wild. A short read is still useful output.
+    // wild. A short read is still useful output, except when hitting the size cap.
     let mut out = Vec::new();
     let mut decoder = ZlibDecoder::new(data);
-    match decoder.read_to_end(&mut out) {
-        Ok(_) => Ok(out),
-        Err(_) if !out.is_empty() => Ok(out),
-        Err(e) => Err(Error::Filter(format!("flate: {e}"))),
+    let mut buf = [0u8; 8192];
+    loop {
+        let remaining = MAX_DECOMPRESSED_BYTES.saturating_sub(out.len());
+        let want = buf.len().min(remaining.saturating_add(1));
+        match decoder.read(&mut buf[..want]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > MAX_DECOMPRESSED_BYTES {
+                    return Err(Error::Filter(format!(
+                        "flate stream exceeds {MAX_DECOMPRESSED_BYTES} byte limit"
+                    )));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) if !out.is_empty() => return Ok(out),
+            Err(e) => return Err(Error::Filter(format!("flate: {e}"))),
+        }
     }
 }
 
-fn unpredictable_len(bpp: usize, columns: usize) -> usize {
-    (bpp * columns + 7) / 8
+fn checked_row_len(bpp_bits: usize, columns: usize) -> Result<usize> {
+    let bits = bpp_bits
+        .checked_mul(columns)
+        .ok_or_else(|| Error::Filter("predictor row width overflow".into()))?;
+    let row_len = bits.div_ceil(8);
+    if row_len == 0 {
+        return Err(Error::Filter("predictor row width is zero".into()));
+    }
+    Ok(row_len)
 }
 
 /// Reverse PNG and TIFF predictors.
@@ -100,10 +131,17 @@ fn unpredict(data: Vec<u8>, parms: Option<&DecodeParms>) -> Result<Vec<u8>> {
     if p.predictor <= 1 {
         return Ok(data);
     }
-    let (colors, bpc, columns) = p.normalized();
-    let bpp_bits = colors * bpc;
-    let bpp = ((bpp_bits + 7) / 8).max(1);
-    let row_len = unpredictable_len(bpp_bits, columns);
+    let (colors, bpc, columns) = p.normalized()?;
+    let bpp_bits = colors
+        .checked_mul(bpc)
+        .ok_or_else(|| Error::Filter("predictor pixel width overflow".into()))?;
+    let bpp = bpp_bits.div_ceil(8).max(1);
+    let row_len = checked_row_len(bpp_bits, columns)?;
+    if row_len > MAX_PREDICTOR_ROW_BYTES {
+        return Err(Error::Filter(format!(
+            "predictor row width {row_len} exceeds {MAX_PREDICTOR_ROW_BYTES} byte limit"
+        )));
+    }
 
     if p.predictor == 2 {
         // TIFF predictor: horizontal differencing, only defined for 8-bit
@@ -113,20 +151,38 @@ fn unpredict(data: Vec<u8>, parms: Option<&DecodeParms>) -> Result<Vec<u8>> {
         }
         let mut out = data;
         let stride = bpp;
-        let mut i = 0;
-        while i + row_len <= out.len() {
+        let mut i: usize = 0;
+        while let Some(end) = i.checked_add(row_len) {
+            if end > out.len() {
+                break;
+            }
             for x in stride..row_len {
                 out[i + x] = out[i + x].wrapping_add(out[i + x - stride]);
             }
-            i += row_len;
+            i = end;
         }
         return Ok(out);
     }
 
     // PNG predictors: each row is prefixed by a filter-type byte.
-    let stride = row_len + 1;
+    let stride = row_len
+        .checked_add(1)
+        .ok_or_else(|| Error::Filter("predictor stride overflow".into()))?;
     let rows = data.len() / stride;
-    let mut out = Vec::with_capacity(rows * row_len);
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let out_len = rows
+        .checked_mul(row_len)
+        .ok_or_else(|| Error::Filter("predictor output size overflow".into()))?;
+    if out_len > MAX_DECOMPRESSED_BYTES {
+        return Err(Error::Filter(format!(
+            "predictor output size {out_len} exceeds {MAX_DECOMPRESSED_BYTES} byte limit"
+        )));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| Error::Filter("predictor output allocation failed".into()))?;
     let mut prev: Vec<u8> = vec![0; row_len];
     for r in 0..rows {
         let base = r * stride;
@@ -356,4 +412,84 @@ fn lzw_decode(data: &[u8], early_change: u8) -> Result<Vec<u8>> {
         let _ = (1u64 << width) - 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn inflate_rejects_output_over_limit() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0u8; 64 * 1024];
+        let total = MAX_DECOMPRESSED_BYTES + chunk.len();
+        let mut written = 0;
+        while written < total {
+            enc.write_all(&chunk).unwrap();
+            written += chunk.len();
+        }
+        let compressed = enc.finish().unwrap();
+        let res = inflate(&compressed);
+        assert!(matches!(res, Err(Error::Filter(_))), "expected size limit error");
+    }
+
+    #[test]
+    fn predictor_rejects_overflowing_and_excessive_row_widths() {
+        // Overflow on 64-bit: 8 * (2^61) wraps to 0.
+        let overflow_parms = DecodeParms {
+            predictor: 2,
+            colors: 1,
+            bits_per_component: 8,
+            columns: 2_305_843_009_213_693_952,
+            early_change: None,
+        };
+        assert!(matches!(
+            unpredict(Vec::new(), Some(&overflow_parms)),
+            Err(Error::Filter(_))
+        ));
+
+        // Non-overflowing 1 GiB row allocation with empty input.
+        let huge_parms = DecodeParms {
+            predictor: 12,
+            colors: 1,
+            bits_per_component: 8,
+            columns: 1_073_741_824,
+            early_change: None,
+        };
+        assert!(matches!(
+            unpredict(Vec::new(), Some(&huge_parms)),
+            Err(Error::Filter(_))
+        ));
+
+        // Valid dimensions with empty input return empty without allocating prev.
+        let valid_parms = DecodeParms {
+            predictor: 12,
+            colors: 1,
+            bits_per_component: 8,
+            columns: 1024,
+            early_change: None,
+        };
+        assert_eq!(unpredict(Vec::new(), Some(&valid_parms)).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn png_up_predictor_round_trips() {
+        let parms = DecodeParms {
+            predictor: 12,
+            colors: 1,
+            bits_per_component: 8,
+            columns: 3,
+            early_change: None,
+        };
+        // Row 0: [1, 2, 3] (filter 2 = Up over zeros -> [1, 2, 3])
+        // Row 1: [4, 6, 8] (diff from Row 0 -> [3, 4, 5])
+        let encoded = vec![2, 1, 2, 3, 2, 3, 4, 5];
+        assert_eq!(
+            unpredict(encoded, Some(&parms)).unwrap(),
+            vec![1, 2, 3, 4, 6, 8]
+        );
+    }
 }

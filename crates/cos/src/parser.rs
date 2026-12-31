@@ -1,8 +1,8 @@
 //! Document loading: cross-reference tables and streams, object streams,
 //! stream decoding, and brute-force repair of damaged files.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -30,6 +30,13 @@ struct ObjStm {
     data: Vec<u8>,
 }
 
+/// Maximum indirect-reference resolution recursion depth.
+const MAX_RESOLVE_DEPTH: usize = 64;
+/// Maximum number of entries accepted from an object stream `/N`.
+const MAX_OBJSTM_OBJECTS: usize = 100_000;
+/// Maximum byte width for a single cross-reference stream `/W` field.
+const MAX_XREF_FIELD_WIDTH: i64 = 8;
+
 /// An open PDF document.
 ///
 /// Objects are resolved lazily and memoised. The original file bytes are kept
@@ -37,8 +44,10 @@ struct ObjStm {
 pub struct Document {
     data: Vec<u8>,
     xref: HashMap<u32, XrefEntry>,
-    cache: RefCell<HashMap<u32, Object>>,
+    cache: RefCell<HashMap<Ref, Object>>,
     objstms: RefCell<HashMap<u32, ObjStm>>,
+    resolving: RefCell<HashSet<u32>>,
+    resolve_depth: Cell<usize>,
     trailer: Dict,
     /// Human-readable notes about repairs performed while loading.
     pub repairs: Vec<String>,
@@ -71,6 +80,8 @@ impl Document {
             xref: HashMap::new(),
             cache: RefCell::new(HashMap::new()),
             objstms: RefCell::new(HashMap::new()),
+            resolving: RefCell::new(HashSet::new()),
+            resolve_depth: Cell::new(0),
             trailer: Dict::new(),
             repairs: Vec::new(),
             version,
@@ -145,236 +156,11 @@ impl Document {
         self.data.is_empty()
     }
 
-    /// Find the final `startxref` offset.
-    fn find_startxref(&self) -> Option<u64> {
-        let data = &self.data;
-        let window = data.len().saturating_sub(4096);
-        let tail = &data[window..];
-        let needle = b"startxref";
-        let mut last = None;
-        let mut i = 0;
-        while i + needle.len() <= tail.len() {
-            if &tail[i..i + needle.len()] == needle {
-                last = Some(i);
-            }
-            i += 1;
-        }
-        let start = window + last? + needle.len();
-        let mut lex = Lexer::at(data, start);
-        lex.skip_whitespace();
-        match lex.next_token().ok()? {
-            Token::Int(v) if v >= 0 => Some(v as u64),
-            _ => None,
-        }
-    }
-
     fn load_xref_chain(&mut self) {
-        let Some(start) = self.find_startxref() else {
-            return;
-        };
-        // Walk the /Prev chain. `visited` guards against loops in hostile files.
-        let mut visited = std::collections::HashSet::new();
-        let mut next = Some(start);
-        let mut first_pass = true;
-        while let Some(off) = next {
-            if !visited.insert(off) || off as usize >= self.data.len() {
-                break;
-            }
-            match self.read_xref_section(off) {
-                Ok((entries, trailer)) => {
-                    for (num, e) in entries {
-                        // Earlier sections win: the chain is newest-first.
-                        self.xref.entry(num).or_insert(e);
-                    }
-                    let prev = trailer.get("Prev").and_then(|o| o.as_i64());
-                    let xref_stm = trailer.get("XRefStm").and_then(|o| o.as_i64());
-                    if first_pass {
-                        for (k, v) in &trailer {
-                            self.trailer.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                        first_pass = false;
-                    } else {
-                        for (k, v) in &trailer {
-                            self.trailer.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                    }
-                    // A hybrid file also has a cross-reference stream.
-                    if let Some(xs) = xref_stm {
-                        if let Ok((e2, _)) = self.read_xref_section(xs as u64) {
-                            for (num, e) in e2 {
-                                self.xref.entry(num).or_insert(e);
-                            }
-                        }
-                    }
-                    next = prev.map(|p| p as u64);
-                }
-                Err(_) => break,
-            }
+        if let Some((xref, trailer)) = read_xref_summary(&self.data) {
+            self.xref = xref;
+            self.trailer = trailer;
         }
-    }
-
-    fn read_xref_section(&mut self, offset: u64) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
-        let offset = offset as usize;
-        if offset >= self.data.len() {
-            return Err(Error::Syntax {
-                offset,
-                msg: "xref offset past end of file".into(),
-            });
-        }
-        let mut lex = Lexer::at(&self.data, offset);
-        lex.skip_whitespace();
-        if lex.starts_with(b"xref") {
-            lex.pos += 4;
-            Self::read_xref_table(&mut lex)
-        } else {
-            self.read_xref_stream(offset)
-        }
-    }
-
-    fn read_xref_table(lex: &mut Lexer<'_>) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
-        let mut entries = Vec::new();
-        loop {
-            lex.skip_whitespace();
-            if lex.starts_with(b"trailer") {
-                lex.pos += 7;
-                break;
-            }
-            let tok = lex.next_token()?;
-            let (start, count) = match tok {
-                Token::Int(s) => match lex.next_token()? {
-                    Token::Int(c) => (s, c),
-                    _ => break,
-                },
-                Token::Eof => break,
-                _ => break,
-            };
-            if start < 0 || count < 0 || count > 2_000_000 {
-                break;
-            }
-            for i in 0..count {
-                lex.skip_whitespace();
-                let tok = lex.next_token()?;
-                let off = match tok {
-                    Token::Int(v) => v,
-                    _ => return Err(Error::Syntax { offset: lex.pos, msg: "bad xref entry offset".into() }),
-                };
-                let gen = match lex.next_token()? {
-                    Token::Int(v) => v,
-                    _ => return Err(Error::Syntax { offset: lex.pos, msg: "bad xref entry gen".into() }),
-                };
-                let kind = match lex.next_token()? {
-                    Token::Keyword(k) => k,
-                    _ => return Err(Error::Syntax { offset: lex.pos, msg: "bad xref entry type".into() }),
-                };
-                let num = (start + i) as u32;
-                match kind.as_str() {
-                    "n" => {
-                        entries.push((
-                            num,
-                            XrefEntry::InFile {
-                                offset: off.max(0) as u64,
-                                gen: gen.clamp(0, 65535) as u16,
-                            },
-                        ));
-                    }
-                    "f" => {
-                        entries.push((
-                            num,
-                            XrefEntry::Free {
-                                next_free: off.max(0) as u32,
-                            },
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let trailer = match lex.parse_object()? {
-            Object::Dict(d) => d,
-            _ => Dict::new(),
-        };
-        Ok((entries, trailer))
-    }
-
-    fn read_xref_stream(&mut self, offset: usize) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
-        let (obj, _) = self.parse_indirect_at(offset)?;
-        let Object::Stream(stream) = obj else {
-            return Err(Error::Syntax {
-                offset,
-                msg: "xref offset does not point at a stream".into(),
-            });
-        };
-        let data = decode_stream(&stream)?;
-        let w: Vec<usize> = stream
-            .dict
-            .get("W")
-            .and_then(|o| o.as_array())
-            .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0).max(0) as usize).collect())
-            .unwrap_or_default();
-        if w.len() < 3 {
-            return Err(Error::Syntax { offset, msg: "xref stream missing /W".into() });
-        }
-        let size = stream.dict.get("Size").and_then(|o| o.as_i64()).unwrap_or(0);
-        let index: Vec<i64> = stream
-            .dict
-            .get("Index")
-            .and_then(|o| o.as_array())
-            .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect())
-            .unwrap_or_else(|| vec![0, size]);
-
-        let row = w[0] + w[1] + w[2];
-        if row == 0 {
-            return Err(Error::Syntax { offset, msg: "xref stream has zero-width rows".into() });
-        }
-        let mut entries = Vec::new();
-        let mut pos = 0usize;
-        let read_field = |data: &[u8], pos: &mut usize, width: usize| -> u64 {
-            let mut v: u64 = 0;
-            for _ in 0..width {
-                v = (v << 8) | data.get(*pos).copied().unwrap_or(0) as u64;
-                *pos += 1;
-            }
-            v
-        };
-        for chunk in index.chunks(2) {
-            if chunk.len() < 2 {
-                break;
-            }
-            let (start, count) = (chunk[0].max(0) as u32, chunk[1].max(0) as u64);
-            for i in 0..count {
-                if pos + row > data.len() {
-                    break;
-                }
-                // A zero-width type field defaults to type 1.
-                let kind = if w[0] == 0 {
-                    1
-                } else {
-                    read_field(&data, &mut pos, w[0])
-                };
-                let f2 = read_field(&data, &mut pos, w[1]);
-                let f3 = read_field(&data, &mut pos, w[2]);
-                let num = start + i as u32;
-                match kind {
-                    0 => entries.push((num, XrefEntry::Free { next_free: f2 as u32 })),
-                    1 => entries.push((
-                        num,
-                        XrefEntry::InFile {
-                            offset: f2,
-                            gen: f3.clamp(0, 65535) as u16,
-                        },
-                    )),
-                    2 => entries.push((
-                        num,
-                        XrefEntry::InStream {
-                            stream_num: f2 as u32,
-                            index: f3 as u32,
-                        },
-                    )),
-                    _ => {}
-                }
-            }
-        }
-        Ok((entries, stream.dict))
     }
 
     /// Rebuild the cross-reference index by scanning every `N G obj` header.
@@ -446,12 +232,19 @@ impl Document {
             }
         }
         if trailer.get("Root").is_none() {
-            let nums: Vec<u32> = self.xref.keys().copied().collect();
-            for n in nums {
-                if let Ok(obj) = self.get_ref(Ref::new(n, 0)) {
+            let live: Vec<(u32, u16)> = self
+                .xref
+                .iter()
+                .filter_map(|(&n, e)| match e {
+                    XrefEntry::InFile { gen, .. } => Some((n, *gen)),
+                    _ => None,
+                })
+                .collect();
+            for (n, gen) in live {
+                if let Ok(obj) = self.get_ref(Ref::new(n, gen)) {
                     if let Some(d) = obj.as_dict() {
                         if d.get("Type").and_then(|t| t.as_name()) == Some("Catalog") {
-                            trailer.insert("Root".into(), Object::Ref(Ref::new(n, 0)));
+                            trailer.insert("Root".into(), Object::Ref(Ref::new(n, gen)));
                             break;
                         }
                     }
@@ -460,13 +253,21 @@ impl Document {
         }
         if trailer.get("Root").is_none() {
             // Search for an encrypt dictionary to report the real reason.
-            for n in self.xref.keys().copied().collect::<Vec<_>>() {
-                if let Ok(obj) = self.get_ref(Ref::new(n, 0)) {
+            let live: Vec<(u32, u16)> = self
+                .xref
+                .iter()
+                .filter_map(|(&n, e)| match e {
+                    XrefEntry::InFile { gen, .. } => Some((n, *gen)),
+                    _ => None,
+                })
+                .collect();
+            for (n, gen) in live {
+                if let Ok(obj) = self.get_ref(Ref::new(n, gen)) {
                     if obj.get("Filter").and_then(|v| v.as_name()).is_some()
                         && obj.get("O").is_some()
                         && obj.get("U").is_some()
                     {
-                        trailer.insert("Encrypt".into(), Object::Ref(Ref::new(n, 0)));
+                        trailer.insert("Encrypt".into(), Object::Ref(Ref::new(n, gen)));
                         break;
                     }
                 }
@@ -504,20 +305,71 @@ impl Document {
     }
 
     /// Resolve an indirect object, memoised.
+    ///
+    /// Enforces generation matching against the current xref entry and parsed
+    /// object header, and guards against self-referential/cyclic resolution.
     pub fn get_ref(&self, r: Ref) -> Result<Object> {
-        if let Some(o) = self.cache.borrow().get(&r.num) {
-            return Ok(o.clone());
-        }
         let Some(entry) = self.xref.get(&r.num).copied() else {
             return Ok(Object::Null);
         };
+        match entry {
+            XrefEntry::Free { .. } => return Ok(Object::Null),
+            XrefEntry::InFile { gen, .. } if gen != r.gen => return Ok(Object::Null),
+            XrefEntry::InStream { .. } if r.gen != 0 => return Ok(Object::Null),
+            _ => {}
+        }
+        if let Some(o) = self.cache.borrow().get(&r) {
+            return Ok(o.clone());
+        }
+
+        if self.resolve_depth.get() >= MAX_RESOLVE_DEPTH {
+            return Err(Error::Syntax {
+                offset: 0,
+                msg: format!("object resolution depth exceeded at {r}"),
+            });
+        }
+        if !self.resolving.borrow_mut().insert(r.num) {
+            return Err(Error::Syntax {
+                offset: 0,
+                msg: format!("cyclic indirect object reference {r}"),
+            });
+        }
+        self.resolve_depth.set(self.resolve_depth.get() + 1);
+        struct ResolveGuard<'a> {
+            doc: &'a Document,
+            num: u32,
+        }
+        impl Drop for ResolveGuard<'_> {
+            fn drop(&mut self) {
+                self.doc.resolving.borrow_mut().remove(&self.num);
+                self.doc
+                    .resolve_depth
+                    .set(self.doc.resolve_depth.get().saturating_sub(1));
+            }
+        }
+        let _guard = ResolveGuard {
+            doc: self,
+            num: r.num,
+        };
+
         let obj = match entry {
             XrefEntry::Free { .. } => Object::Null,
             XrefEntry::InFile { offset, .. } => match self.parse_indirect_at(offset as usize) {
-                Ok((o, _)) => o,
+                Ok((o, parsed_ref)) if parsed_ref == r => o,
+                Ok((_, parsed_ref)) => match self.scan_for_object(r.num, r.gen) {
+                    Some(o) => o,
+                    None => {
+                        return Err(Error::Syntax {
+                            offset: offset as usize,
+                            msg: format!(
+                                "object header mismatch: expected {r}, got {parsed_ref}"
+                            ),
+                        });
+                    }
+                },
                 Err(e) => {
                     // A wrong offset is common in damaged files; try a scan.
-                    match self.scan_for_object(r.num) {
+                    match self.scan_for_object(r.num, r.gen) {
                         Some(o) => o,
                         None => return Err(e),
                     }
@@ -529,16 +381,16 @@ impl Document {
             // Objects inside an object stream are already plaintext: the
             // containing stream was decrypted as a whole. The /Encrypt
             // dictionary itself is never encrypted.
-            (Some(sec), XrefEntry::InFile { .. }) if Some(r.num) != self.encrypt_num => {
-                decrypt_object(&obj, sec, r.num)?
+            (Some(sec), XrefEntry::InFile { gen, .. }) if Some(r.num) != self.encrypt_num => {
+                decrypt_object(&obj, sec, r.num, gen)?
             }
             _ => obj,
         };
-        self.cache.borrow_mut().insert(r.num, obj.clone());
+        self.cache.borrow_mut().insert(r, obj.clone());
         Ok(obj)
     }
 
-    fn scan_for_object(&self, num: u32) -> Option<Object> {
+    fn scan_for_object(&self, num: u32, gen: u16) -> Option<Object> {
         let needle = format!("{num}");
         let data = &self.data;
         let mut i = 0usize;
@@ -550,14 +402,16 @@ impl Document {
             let ok_before = at == 0 || is_whitespace(data[at - 1]) || data[at - 1].is_delimiter_or_open();
             if ok_before {
                 let mut lex = Lexer::at(data, at);
-                if let (Ok(Token::Int(n)), Ok(Token::Int(_)), Ok(Token::Keyword(k))) = (
+                if let (Ok(Token::Int(n)), Ok(Token::Int(g)), Ok(Token::Keyword(k))) = (
                     lex.next_token(),
                     lex.next_token(),
                     lex.next_token(),
                 ) {
-                    if n == num as i64 && k == "obj" {
-                        if let Ok((o, _)) = self.parse_indirect_at(at) {
-                            return Some(o);
+                    if n == num as i64 && g == gen as i64 && k == "obj" {
+                        if let Ok((o, parsed_ref)) = self.parse_indirect_at(at) {
+                            if parsed_ref == Ref::new(num, gen) {
+                                return Some(o);
+                            }
                         }
                     }
                 }
@@ -576,7 +430,9 @@ impl Document {
         let Some(&(_num, off)) = stm.offsets.get(index as usize) else {
             return Ok(Object::Null);
         };
-        let start = stm.first + off;
+        let Some(start) = stm.first.checked_add(off) else {
+            return Ok(Object::Null);
+        };
         if start > stm.data.len() {
             return Ok(Object::Null);
         }
@@ -593,17 +449,56 @@ impl Document {
             return Ok(());
         };
         let data = decode_stream(&stream)?;
-        let n = stream.dict.get("N").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
-        let first = stream.dict.get("First").and_then(|o| o.as_i64()).unwrap_or(0).max(0) as usize;
+        let raw_n = stream.dict.get("N").and_then(|o| o.as_i64()).unwrap_or(0);
+        if raw_n < 0 {
+            return Err(Error::Syntax {
+                offset: 0,
+                msg: "object stream has negative /N".into(),
+            });
+        }
+        let raw_first = stream.dict.get("First").and_then(|o| o.as_i64()).unwrap_or(0);
+        if raw_first < 0 {
+            return Err(Error::Syntax {
+                offset: 0,
+                msg: "object stream has negative /First".into(),
+            });
+        }
+        let first = usize::try_from(raw_first).map_err(|_| Error::Syntax {
+            offset: 0,
+            msg: "object stream /First out of range".into(),
+        })?;
+        // Each header entry holds at least two integers and a separator (~3+ bytes).
+        let header_len = if first > 0 {
+            first.min(data.len())
+        } else {
+            data.len()
+        };
+        let max_pairs = header_len.saturating_add(1) / 3;
+        let n = usize::try_from(raw_n).unwrap_or(usize::MAX);
+        if n > MAX_OBJSTM_OBJECTS || n > max_pairs {
+            return Err(Error::Syntax {
+                offset: 0,
+                msg: format!("object stream /N ({raw_n}) exceeds header bounds"),
+            });
+        }
         let mut lex = Lexer::new(&data);
-        let mut offsets = Vec::with_capacity(n);
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve(n)
+            .map_err(|_| Error::Filter("object stream offset table allocation failed".into()))?;
         for _ in 0..n {
             let num = match lex.next_token() {
-                Ok(Token::Int(v)) => v as u32,
+                Ok(Token::Int(v)) if v >= 0 => match u32::try_from(v) {
+                    Ok(num) => num,
+                    Err(_) => break,
+                },
                 _ => break,
             };
             let off = match lex.next_token() {
-                Ok(Token::Int(v)) => v.max(0) as usize,
+                Ok(Token::Int(v)) if v >= 0 => match usize::try_from(v) {
+                    Ok(off) => off,
+                    Err(_) => break,
+                },
                 _ => break,
             };
             offsets.push((num, off));
@@ -640,110 +535,381 @@ impl Document {
 
     /// Parse `N G obj ... endobj` at a byte offset.
     fn parse_indirect_at(&self, offset: usize) -> Result<(Object, Ref)> {
-        let data = &self.data;
-        if offset >= data.len() {
-            return Err(Error::Syntax { offset, msg: "object offset past end".into() });
-        }
-        let mut lex = Lexer::at(data, offset);
-        lex.skip_whitespace();
-        let num = match lex.next_token()? {
-            Token::Int(v) if v >= 0 => v as u32,
-            _ => return Err(Error::Syntax { offset, msg: "expected object number".into() }),
-        };
-        let gen = match lex.next_token()? {
-            Token::Int(v) if (0..=65535).contains(&v) => v as u16,
-            _ => return Err(Error::Syntax { offset, msg: "expected generation number".into() }),
-        };
-        match lex.next_token()? {
-            Token::Keyword(k) if k == "obj" => {}
-            _ => return Err(Error::Syntax { offset, msg: "expected `obj`".into() }),
-        }
-        let r = Ref::new(num, gen);
-        let obj = lex.parse_object()?;
+        parse_indirect_at_in(&self.data, offset, Some(self))
+    }
+}
 
-        // Stream body?
-        let save = lex.pos;
+/// Parse `N G obj ... endobj` directly from a byte slice, optionally resolving
+/// indirect `/Length` references via `doc`.
+fn parse_indirect_at_in(
+    data: &[u8],
+    offset: usize,
+    doc: Option<&Document>,
+) -> Result<(Object, Ref)> {
+    if offset >= data.len() {
+        return Err(Error::Syntax { offset, msg: "object offset past end".into() });
+    }
+    let mut lex = Lexer::at(data, offset);
+    lex.skip_whitespace();
+    let num = match lex.next_token()? {
+        Token::Int(v) if v >= 0 => v as u32,
+        _ => return Err(Error::Syntax { offset, msg: "expected object number".into() }),
+    };
+    let gen = match lex.next_token()? {
+        Token::Int(v) if (0..=65535).contains(&v) => v as u16,
+        _ => return Err(Error::Syntax { offset, msg: "expected generation number".into() }),
+    };
+    match lex.next_token()? {
+        Token::Keyword(k) if k == "obj" => {}
+        _ => return Err(Error::Syntax { offset, msg: "expected `obj`".into() }),
+    }
+    let r = Ref::new(num, gen);
+    let obj = lex.parse_object()?;
+
+    // Stream body?
+    let save = lex.pos;
+    lex.skip_whitespace();
+    if lex.starts_with(b"stream") {
+        let dict = match &obj {
+            Object::Dict(d) => d.clone(),
+            _ => {
+                return Err(Error::Syntax {
+                    offset: lex.pos,
+                    msg: "stream without dictionary".into(),
+                })
+            }
+        };
+        lex.pos += 6;
+        // The keyword is followed by CRLF or LF (a lone CR is tolerated).
+        if lex.peek_byte() == Some(b'\r') {
+            lex.pos += 1;
+        }
+        if lex.peek_byte() == Some(b'\n') {
+            lex.pos += 1;
+        }
+        let body_start = lex.pos;
+        let declared = dict
+            .get("Length")
+            .and_then(|o| match o {
+                Object::Ref(r) => doc.and_then(|d| d.get_ref(*r).ok().and_then(|v| v.as_i64())),
+                other => other.as_i64(),
+            })
+            .filter(|v| *v >= 0)
+            .map(|v| v as usize);
+
+        let mut end = None;
+        let mut raw = Vec::new();
+        if let Some(len) = declared {
+            let stop = body_start.saturating_add(len);
+            if stop <= data.len() {
+                // Trust /Length only if `endstream` follows nearby.
+                let mut probe = Lexer::at(data, stop);
+                probe.skip_whitespace();
+                if probe.starts_with(b"endstream") {
+                    raw = data[body_start..stop].to_vec();
+                    end = Some(stop);
+                }
+            }
+        }
+        if end.is_none() {
+            // Fall back to searching for the `endstream` keyword.
+            match find_subslice(&data[body_start..], b"endstream") {
+                Some(idx) => {
+                    let mut stop = body_start + idx;
+                    // Trim the EOL that precedes `endstream`.
+                    if stop > body_start && data[stop - 1] == b'\n' {
+                        stop -= 1;
+                        if stop > body_start && data[stop - 1] == b'\r' {
+                            stop -= 1;
+                        }
+                    }
+                    raw = data[body_start..stop].to_vec();
+                    end = Some(stop);
+                }
+                None => {
+                    raw = data[body_start..].to_vec();
+                    end = Some(data.len());
+                }
+            }
+        }
+        let mut pos = end.unwrap_or(data.len());
+        let lex2 = Lexer::at(data, pos);
+        if lex2.starts_with(b"endstream") {
+            pos = lex2.pos + 9;
+        }
+        let _ = pos;
+        let mut dict = dict;
+        dict.insert("Length".into(), Object::Int(raw.len() as i64));
+        return Ok((Object::Stream(Stream { dict, raw, inline: false }), r));
+    }
+    let _ = save;
+    Ok((obj, r))
+}
+
+/// Read the cross-reference chain and merged trailer directly from `data`
+/// without decoding object streams or triggering brute-force repair.
+///
+/// Returns `None` if `startxref` is missing or the head xref section cannot be parsed.
+pub(crate) fn read_xref_summary(data: &[u8]) -> Option<(HashMap<u32, XrefEntry>, Dict)> {
+    let start = crate::writer::find_startxref(data)?;
+    let mut xref: HashMap<u32, XrefEntry> = HashMap::new();
+    let mut trailer = Dict::new();
+    let mut visited = HashSet::new();
+    let mut next = Some(start);
+    let mut loaded_head = false;
+    while let Some(off) = next {
+        if !visited.insert(off) || off as usize >= data.len() {
+            break;
+        }
+        match read_xref_section_in(data, off) {
+            Ok((entries, sec_trailer)) => {
+                loaded_head = true;
+                for (num, e) in entries {
+                    // Earlier sections win: the chain is newest-first.
+                    xref.entry(num).or_insert(e);
+                }
+                let prev = sec_trailer
+                    .get("Prev")
+                    .and_then(|o| o.as_i64())
+                    .filter(|&p| p >= 0)
+                    .map(|p| p as u64);
+                let xref_stm = sec_trailer
+                    .get("XRefStm")
+                    .and_then(|o| o.as_i64())
+                    .filter(|&p| p >= 0)
+                    .map(|p| p as u64);
+                for (k, v) in &sec_trailer {
+                    trailer.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if let Some(xs) = xref_stm {
+                    if let Ok((e2, _)) = read_xref_section_in(data, xs) {
+                        for (num, e) in e2 {
+                            xref.entry(num).or_insert(e);
+                        }
+                    }
+                }
+                next = prev;
+            }
+            Err(_) => break,
+        }
+    }
+    loaded_head.then_some((xref, trailer))
+}
+
+fn read_xref_section_in(data: &[u8], offset: u64) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
+    let offset = usize::try_from(offset).map_err(|_| Error::Syntax {
+        offset: usize::MAX,
+        msg: "xref offset out of range".into(),
+    })?;
+    if offset >= data.len() {
+        return Err(Error::Syntax {
+            offset,
+            msg: "xref offset past end of file".into(),
+        });
+    }
+    let mut lex = Lexer::at(data, offset);
+    lex.skip_whitespace();
+    if lex.starts_with(b"xref") {
+        lex.pos += 4;
+        read_xref_table_in(&mut lex)
+    } else {
+        read_xref_stream_in(data, offset)
+    }
+}
+
+fn read_xref_table_in(lex: &mut Lexer<'_>) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
+    let mut entries = Vec::new();
+    loop {
         lex.skip_whitespace();
-        if lex.starts_with(b"stream") {
-            let dict = match &obj {
-                Object::Dict(d) => d.clone(),
+        if lex.starts_with(b"trailer") {
+            lex.pos += 7;
+            break;
+        }
+        let tok = lex.next_token()?;
+        let (start, count) = match tok {
+            Token::Int(s) => match lex.next_token()? {
+                Token::Int(c) => (s, c),
+                _ => break,
+            },
+            Token::Eof => break,
+            _ => break,
+        };
+        if start < 0 || count < 0 || count > 2_000_000 {
+            break;
+        }
+        for i in 0..count {
+            lex.skip_whitespace();
+            let off = match lex.next_token()? {
+                Token::Int(v) => v,
                 _ => {
                     return Err(Error::Syntax {
                         offset: lex.pos,
-                        msg: "stream without dictionary".into(),
+                        msg: "bad xref entry offset".into(),
                     })
                 }
             };
-            lex.pos += 6;
-            // The keyword is followed by CRLF or LF (a lone CR is tolerated).
-            if lex.peek_byte() == Some(b'\r') {
-                lex.pos += 1;
-            }
-            if lex.peek_byte() == Some(b'\n') {
-                lex.pos += 1;
-            }
-            let body_start = lex.pos;
-            let declared = dict
-                .get("Length")
-                .map(|o| match o {
-                    Object::Ref(r) => self.get_ref(*r).ok().and_then(|v| v.as_i64()),
-                    other => other.as_i64(),
-                })
-                .flatten()
-                .filter(|v| *v >= 0)
-                .map(|v| v as usize);
-
-            let mut end = None;
-            let mut raw = Vec::new();
-            if let Some(len) = declared {
-                let stop = body_start.saturating_add(len);
-                if stop <= data.len() {
-                    // Trust /Length only if `endstream` follows nearby.
-                    let mut probe = Lexer::at(data, stop);
-                    probe.skip_whitespace();
-                    if probe.starts_with(b"endstream") {
-                        raw = data[body_start..stop].to_vec();
-                        end = Some(stop);
-                    }
+            let gen = match lex.next_token()? {
+                Token::Int(v) => v,
+                _ => {
+                    return Err(Error::Syntax {
+                        offset: lex.pos,
+                        msg: "bad xref entry gen".into(),
+                    })
                 }
-            }
-            if end.is_none() {
-                // Fall back to searching for the `endstream` keyword.
-                match find_subslice(&data[body_start..], b"endstream") {
-                    Some(idx) => {
-                        let mut stop = body_start + idx;
-                        // Trim the EOL that precedes `endstream`.
-                        if stop > body_start && data[stop - 1] == b'\n' {
-                            stop -= 1;
-                            if stop > body_start && data[stop - 1] == b'\r' {
-                                stop -= 1;
-                            }
-                        }
-                        raw = data[body_start..stop].to_vec();
-                        end = Some(stop);
-                    }
-                    None => {
-                        raw = data[body_start..].to_vec();
-                        end = Some(data.len());
-                    }
+            };
+            let kind = match lex.next_token()? {
+                Token::Keyword(k) => k,
+                _ => {
+                    return Err(Error::Syntax {
+                        offset: lex.pos,
+                        msg: "bad xref entry type".into(),
+                    })
                 }
+            };
+            let Some(num) = start.checked_add(i).and_then(|v| u32::try_from(v).ok()) else {
+                break;
+            };
+            match kind.as_str() {
+                "n" => entries.push((
+                    num,
+                    XrefEntry::InFile {
+                        offset: off.max(0) as u64,
+                        gen: gen.clamp(0, 65535) as u16,
+                    },
+                )),
+                "f" => entries.push((
+                    num,
+                    XrefEntry::Free {
+                        next_free: off.max(0) as u32,
+                    },
+                )),
+                _ => {}
             }
-            let mut pos = end.unwrap_or(data.len());
-            let lex2 = Lexer::at(data, pos);
-            if lex2.starts_with(b"endstream") {
-                pos = lex2.pos + 9;
-            }
-            let _ = pos;
-            let mut dict = dict;
-            dict.insert(
-                "Length".into(),
-                Object::Int(raw.len() as i64),
-            );
-            return Ok((Object::Stream(Stream { dict, raw, inline: false }), r));
         }
-        let _ = save;
-        Ok((obj, r))
     }
+    let trailer = match lex.parse_object()? {
+        Object::Dict(d) => d,
+        _ => Dict::new(),
+    };
+    Ok((entries, trailer))
+}
+
+fn read_xref_stream_in(data: &[u8], offset: usize) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {
+    let (obj, _) = parse_indirect_at_in(data, offset, None)?;
+    let Object::Stream(stream) = obj else {
+        return Err(Error::Syntax {
+            offset,
+            msg: "xref offset does not point at a stream".into(),
+        });
+    };
+    let decoded = decode_stream(&stream)?;
+    let Some(w_arr) = stream.dict.get("W").and_then(|o| o.as_array()) else {
+        return Err(Error::Syntax {
+            offset,
+            msg: "xref stream missing /W".into(),
+        });
+    };
+    if w_arr.len() != 3 {
+        return Err(Error::Syntax {
+            offset,
+            msg: "xref stream /W must have 3 entries".into(),
+        });
+    }
+    let mut w = [0usize; 3];
+    for (slot, obj) in w.iter_mut().zip(w_arr.iter()) {
+        let v = obj.as_i64().ok_or_else(|| Error::Syntax {
+            offset,
+            msg: "xref stream /W entry must be an integer".into(),
+        })?;
+        if !(0..=MAX_XREF_FIELD_WIDTH).contains(&v) {
+            return Err(Error::Syntax {
+                offset,
+                msg: format!("unsupported xref stream /W field width {v}"),
+            });
+        }
+        *slot = v as usize;
+    }
+    let row = w[0]
+        .checked_add(w[1])
+        .and_then(|s| s.checked_add(w[2]))
+        .ok_or_else(|| Error::Syntax {
+            offset,
+            msg: "xref stream row width overflow".into(),
+        })?;
+    if row == 0 {
+        return Err(Error::Syntax {
+            offset,
+            msg: "xref stream has zero-width rows".into(),
+        });
+    }
+
+    let size = stream.dict.get("Size").and_then(|o| o.as_i64()).unwrap_or(0);
+    let index: Vec<i64> = stream
+        .dict
+        .get("Index")
+        .and_then(|o| o.as_array())
+        .map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect())
+        .unwrap_or_else(|| vec![0, size]);
+
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let read_field = |buf: &[u8], pos: &mut usize, width: usize| -> u64 {
+        let mut v: u64 = 0;
+        for _ in 0..width {
+            v = (v << 8) | buf[*pos] as u64;
+            *pos += 1;
+        }
+        v
+    };
+    for chunk in index.chunks(2) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let Ok(start) = u32::try_from(chunk[0]) else {
+            break;
+        };
+        let Ok(count) = u64::try_from(chunk[1]) else {
+            break;
+        };
+        for i in 0..count {
+            let Some(end) = pos.checked_add(row) else {
+                break;
+            };
+            if end > decoded.len() {
+                break;
+            }
+            // A zero-width type field defaults to type 1.
+            let kind = if w[0] == 0 {
+                1
+            } else {
+                read_field(&decoded, &mut pos, w[0])
+            };
+            let f2 = read_field(&decoded, &mut pos, w[1]);
+            let f3 = read_field(&decoded, &mut pos, w[2]);
+            let Some(num) = u32::try_from(i).ok().and_then(|off| start.checked_add(off)) else {
+                break;
+            };
+            match kind {
+                0 => entries.push((num, XrefEntry::Free { next_free: f2 as u32 })),
+                1 => entries.push((
+                    num,
+                    XrefEntry::InFile {
+                        offset: f2,
+                        gen: f3.clamp(0, 65535) as u16,
+                    },
+                )),
+                2 => entries.push((
+                    num,
+                    XrefEntry::InStream {
+                        stream_num: f2 as u32,
+                        index: f3 as u32,
+                    },
+                )),
+                _ => {}
+            }
+        }
+    }
+    Ok((entries, stream.dict))
 }
 
 trait DelimOrOpen {
@@ -838,19 +1004,20 @@ pub fn dict_name(dict: &Dict, key: &str) -> Option<String> {
     dict.get(key).and_then(|o| o.as_name()).map(|s| s.to_string())
 }
 
-/// Decrypt every string and stream body inside one object.
-fn decrypt_object(obj: &Object, sec: &SecurityHandler, num: u32) -> Result<Object> {
+/// Decrypt every string and stream body inside one object using its `(num, gen)`
+/// and separate `/StrF` vs `/StmF` crypt-filter selections.
+fn decrypt_object(obj: &Object, sec: &SecurityHandler, num: u32, gen: u16) -> Result<Object> {
     Ok(match obj {
-        Object::Str(bytes) => Object::Str(sec.decrypt(num, 0, bytes)?),
+        Object::Str(bytes) => Object::Str(sec.decrypt_string(num, gen, bytes)?),
         Object::Array(items) => Object::Array(
             items
                 .iter()
-                .map(|i| decrypt_object(i, sec, num))
+                .map(|i| decrypt_object(i, sec, num, gen))
                 .collect::<Result<Vec<_>>>()?,
         ),
         Object::Dict(d) => Object::Dict(
             d.iter()
-                .map(|(k, v)| Ok((k.clone(), decrypt_object(v, sec, num)?)))
+                .map(|(k, v)| Ok((k.clone(), decrypt_object(v, sec, num, gen)?)))
                 .collect::<Result<Dict>>()?,
         ),
         Object::Stream(s) => {
@@ -863,12 +1030,12 @@ fn decrypt_object(obj: &Object, sec: &SecurityHandler, num: u32) -> Result<Objec
             let dict = s
                 .dict
                 .iter()
-                .map(|(k, v)| Ok((k.clone(), decrypt_object(v, sec, num)?)))
+                .map(|(k, v)| Ok((k.clone(), decrypt_object(v, sec, num, gen)?)))
                 .collect::<Result<Dict>>()?;
             let raw = if is_metadata && !sec.encrypt_metadata {
                 s.raw.clone()
             } else {
-                sec.decrypt(num, 0, &s.raw)?
+                sec.decrypt_stream(num, gen, &s.raw)?
             };
             Object::Stream(Stream::new(dict, raw))
         }
@@ -1003,5 +1170,114 @@ pub mod tests {
         let doc = Document::from_bytes_with_password(bytes, b"correct horse").unwrap();
         assert!(doc.catalog_ref().is_some());
         assert!(doc.security().is_some());
+    }
+
+    #[test]
+    fn rejects_overflowing_xref_stream_widths() {
+        let mut s_dict = Dict::new();
+        s_dict.insert("Type".into(), Object::name("XRef"));
+        s_dict.insert("Size".into(), Object::Int(2));
+        s_dict.insert(
+            "W".into(),
+            Object::Array(vec![
+                Object::Int(3),
+                Object::Int(i64::MAX),
+                Object::Int(i64::MAX),
+            ]),
+        );
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n");
+        crate::writer::write_object(&Object::Stream(Stream::new(s_dict, vec![1])), &mut pdf);
+        pdf.extend_from_slice(b"\nendobj\n");
+        assert!(matches!(read_xref_stream_in(&pdf, 9), Err(Error::Syntax { .. })));
+    }
+
+    #[test]
+    fn rejects_excessive_objstm_count() {
+        let mut s_dict = Dict::new();
+        s_dict.insert("Type".into(), Object::name("ObjStm"));
+        s_dict.insert("N".into(), Object::Int(i64::MAX));
+        s_dict.insert("First".into(), Object::Int(4));
+        let mut b = crate::build::PdfBuilder::new();
+        let stm_ref = b.add(Object::Stream(Stream::new(s_dict, b"1 0 null".to_vec())));
+        b.root = Some(stm_ref);
+        let doc = Document::from_bytes(b.finish().unwrap()).unwrap();
+        assert!(matches!(doc.ensure_objstm(stm_ref.num), Err(Error::Syntax { .. })));
+    }
+
+    #[test]
+    fn guards_against_objstm_resolution_cycle() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let xref_pos = pdf.len();
+        // Object 1 claims to live inside object stream 1.
+        pdf.extend_from_slice(
+            format!(
+                "1 0 obj\n<< /Type /XRef /Size 2 /W [1 1 1] /Root 1 0 R /Length 6 >>\nstream\n\x00\x00\x01\x02\x01\x00\nendstream\nendobj\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = Document::from_bytes(pdf).unwrap();
+        assert!(matches!(doc.get_ref(Ref::new(1, 0)), Err(Error::Syntax { .. })));
+    }
+
+    #[test]
+    fn validates_generation_and_decrypts_nonzero_generation() {
+        let id0 = b"0123456789abcdef";
+        let sec = SecurityHandler::new_aes128("pw", "owner", crate::security::permissions::ALL, id0);
+        let plain = b"gen-one-secret";
+        let cipher = sec.encrypt_string(2, 1, plain).unwrap();
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 1 obj\n");
+        crate::writer::write_object(&Object::Str(cipher), &mut pdf);
+        pdf.extend_from_slice(b"\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n");
+        crate::writer::write_object(&Object::Dict(sec.encrypt_dict()), &mut pdf);
+        pdf.extend_from_slice(b"\nendobj\n");
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00001 n \n{off3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R /ID [<30313233343536373839616263646566> <30313233343536373839616263646566>] >>\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let doc = Document::from_bytes_with_password(pdf, b"pw").unwrap();
+        // Stale generation 0 must NOT alias object 2 generation 1.
+        assert_eq!(doc.get_ref(Ref::new(2, 0)).unwrap(), Object::Null);
+        // Matching generation 1 must decrypt with generation 1's per-object key.
+        assert_eq!(
+            doc.get_ref(Ref::new(2, 1)).unwrap(),
+            Object::Str(plain.to_vec())
+        );
+    }
+
+    #[test]
+    fn self_referential_stream_length_does_not_stack_overflow() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Length 2 0 R >>\nstream\nabc\nendstream\nendobj\n");
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = Document::from_bytes(pdf).unwrap();
+        let obj = doc.get_ref(Ref::new(2, 0)).unwrap();
+        let Object::Stream(s) = obj else {
+            panic!("expected stream");
+        };
+        assert_eq!(s.raw, b"abc");
     }
 }

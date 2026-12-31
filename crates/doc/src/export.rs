@@ -235,7 +235,7 @@ fn blocks(items: &[acroforge_render::TextItem]) -> Vec<Block> {
     let median = sizes.get(sizes.len() / 2).copied().unwrap_or(10.0);
 
     // Group into lines by baseline, then into paragraphs by vertical gap.
-    let mut lines: Vec<(f64, f64, String)> = Vec::new();
+    let mut lines: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut sorted: Vec<&acroforge_render::TextItem> = items.iter().collect();
     sorted.sort_by(|a, b| {
         a.bbox()[1]
@@ -246,16 +246,26 @@ fn blocks(items: &[acroforge_render::TextItem]) -> Vec<Block> {
     for item in sorted {
         let y0 = item.bbox()[1];
         match lines.last_mut() {
-            Some((last_y, last_size, text)) if (y0 - *last_y).abs() <= *last_size * 0.55 => {
+            Some((last_y, last_size, last_end_x, text))
+                if (y0 - *last_y).abs() <= *last_size * 0.55 =>
+            {
+                let sz = (*last_size).max(item.size).max(1.0);
+                if item.x - *last_end_x > sz * 0.18
+                    && !text.ends_with(' ')
+                    && !item.text.starts_with(' ')
+                {
+                    text.push(' ');
+                }
                 text.push_str(&item.text);
+                *last_end_x = (*last_end_x).max(item.end_x);
             }
-            _ => lines.push((y0, item.size.max(1.0), item.text.clone())),
+            _ => lines.push((y0, item.size.max(1.0), item.end_x, item.text.clone())),
         }
     }
 
     let mut out = Vec::with_capacity(lines.len());
     let mut previous_y: Option<f64> = None;
-    for (y, size, text) in lines {
+    for (y, size, _end_x, text) in lines {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
@@ -359,5 +369,39 @@ mod tests {
             Some(ExportFormat::Jpeg)
         );
         assert_eq!(ExportFormat::from_path(Path::new("x.tif")), None);
+    }
+
+    #[test]
+    fn html_blocks_recover_spaces_between_positioned_words() {
+        let items = vec![
+            acroforge_render::TextItem {
+                x: 10.0,
+                y: 50.0,
+                end_x: 40.0,
+                end_y: 50.0,
+                size: 12.0,
+                text: "Hello".into(),
+            },
+            acroforge_render::TextItem {
+                x: 48.0,
+                y: 50.0,
+                end_x: 82.0,
+                end_y: 50.0,
+                size: 12.0,
+                text: "world".into(),
+            },
+            acroforge_render::TextItem {
+                x: 10.0,
+                y: 70.0,
+                end_x: 30.0,
+                end_y: 70.0,
+                size: 12.0,
+                text: "Next".into(),
+            },
+        ];
+        let b = blocks(&items);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].text, "Hello world");
+        assert_eq!(b[1].text, "Next");
     }
 }

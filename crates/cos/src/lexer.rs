@@ -259,6 +259,12 @@ impl<'a> Lexer<'a> {
                     }
                     out.push(b')');
                 }
+                b'\r' => {
+                    out.push(b'\n');
+                    if self.peek_byte() == Some(b'\n') {
+                        self.pos += 1;
+                    }
+                }
                 other => out.push(other),
             }
         }
@@ -407,7 +413,7 @@ fn decode_name(raw: &[u8]) -> String {
         out.push(raw[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::object::name_string_from_bytes(&out)
 }
 
 #[cfg(test)]
@@ -478,5 +484,28 @@ mod tests {
         let d = o.as_dict().unwrap();
         assert_eq!(d["A"].as_array().unwrap().len(), 3);
         assert_eq!(d["B"].get("C").unwrap().as_bool(), Some(true));
+    }
+
+    #[test]
+    fn unescaped_eol_markers_normalize_to_lf() {
+        let mut l = Lexer::new(b"(a\r\nb)(a\rb)(a\nb)(a\\\r\nb)(a\\\rb)(a\\\nb)");
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"a\nb".to_vec()));
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"a\nb".to_vec()));
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"a\nb".to_vec()));
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"ab".to_vec()));
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"ab".to_vec()));
+        assert_eq!(l.next_token().unwrap(), Token::Str(b"ab".to_vec()));
+    }
+
+    #[test]
+    fn distinct_non_utf8_names_stay_distinct_in_dict() {
+        let mut l = Lexer::new(b"<< /F#E9 1 /F#EA 2 >>");
+        let o = l.parse_object().unwrap();
+        let d = o.as_dict().unwrap();
+        assert_eq!(d.len(), 2);
+        let k1 = crate::object::name_string_from_bytes(&[b'F', 0xE9]);
+        let k2 = crate::object::name_string_from_bytes(&[b'F', 0xEA]);
+        assert_eq!(d.get(&k1).and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(d.get(&k2).and_then(|v| v.as_i64()), Some(2));
     }
 }

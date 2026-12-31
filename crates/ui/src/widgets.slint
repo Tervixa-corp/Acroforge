@@ -38,14 +38,32 @@ export component AfBrandMark inherits Rectangle {
     width: root.size;
     height: root.size;
     border-radius: root.size * 0.28;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
     clip: true;
     background: transparent;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: "AcroForge Home";
+    accessible-action-default => { root.clicked(); }
 
     Image {
         width: parent.width;
         height: parent.height;
         source: @image-url("../../../assets/icon.png");
         image-fit: contain;
+        accessible-role: none;
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 
     TouchArea {
@@ -62,12 +80,24 @@ export component AfInput inherits Rectangle {
     in property <bool> read-only: false;
     in property <bool> mono: false;
     in property <bool> pill: false;
+    in property <bool> auto-focus: false;
     in property <length> input-height: 36px;
     in property <length> font-sz: 12.5px;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
     in property <string> leading-icon: "";
     callback edited(string);
     callback accepted(string);
+    callback focus-lost(string);
+
+    public function focus-input() {
+        ti.focus();
+    }
+
+    init => {
+        if root.auto-focus {
+            ti.focus();
+        }
+    }
 
     height: root.input-height;
     min-width: 36px;
@@ -132,6 +162,11 @@ export component AfInput inherits Rectangle {
                 selection-foreground-color: Theme.text-primary;
                 edited => { root.edited(self.text); }
                 accepted => { root.accepted(self.text); }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.focus-lost(self.text);
+                    }
+                }
             }
         }
     }
@@ -144,17 +179,44 @@ export component AfComboBox inherits Rectangle {
     in property <length> combo-height: 36px;
     callback selected(int);
 
+    property <int> highlighted-index: 0;
+    property <bool> popup-open: false;
     property <string> current-label: (root.current-index >= 0 && root.current-index < root.model.length)
         ? root.model[root.current-index]
         : "";
+
+    function open-popup() {
+        root.highlighted-index = root.model.length > 0
+            ? max(0, min(root.current-index, root.model.length - 1))
+            : 0;
+        root.popup-open = true;
+        popup.show();
+    }
+
+    function select-index(idx: int) {
+        if idx >= 0 && idx < root.model.length {
+            root.current-index = idx;
+            root.highlighted-index = idx;
+            root.selected(idx);
+        }
+    }
 
     height: root.combo-height;
     min-width: 80px;
     border-radius: Theme.radius-md;
     background: ta.pressed ? Theme.surface-container-highest
         : (ta.has-hover ? Theme.surface-container-high : Theme.surface-container-low);
-    border-width: 1px;
-    border-color: ta.has-hover ? Theme.border-strong : Theme.border-default;
+    border-width: (fs.has-focus || root.popup-open) ? 1.5px : 1px;
+    border-color: (fs.has-focus || root.popup-open) ? Theme.accent-focus
+        : (ta.has-hover ? Theme.border-strong : Theme.border-default);
+    forward-focus: fs;
+
+    accessible-role: combobox;
+    accessible-enabled: true;
+    accessible-expandable: true;
+    accessible-expanded: root.popup-open;
+    accessible-value: root.current-label;
+    accessible-action-expand => { root.open-popup(); }
 
     animate background { duration: 120ms; easing: ease-out; }
     animate border-color { duration: 120ms; easing: ease-out; }
@@ -173,6 +235,7 @@ export component AfComboBox inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+            accessible-role: none;
         }
         VecIcon {
             path-data: "M6 9l6 6 6-6";
@@ -182,9 +245,42 @@ export component AfComboBox inherits Rectangle {
         }
     }
 
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.open-popup();
+                return accept;
+            } else if event.text == Key.DownArrow {
+                if root.model.length > 0 {
+                    root.select-index(min(root.model.length - 1, root.current-index + 1));
+                }
+                return accept;
+            } else if event.text == Key.UpArrow {
+                if root.model.length > 0 {
+                    root.select-index(max(0, root.current-index - 1));
+                }
+                return accept;
+            } else if event.text == Key.Home {
+                if root.model.length > 0 {
+                    root.select-index(0);
+                }
+                return accept;
+            } else if event.text == Key.End {
+                if root.model.length > 0 {
+                    root.select-index(root.model.length - 1);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { popup.show(); }
+        clicked => {
+            fs.focus();
+            root.open-popup();
+        }
     }
 
     popup := PopupWindow {
@@ -192,57 +288,99 @@ export component AfComboBox inherits Rectangle {
         y: root.height + 4px;
         width: max(root.width, 140px);
         close-policy: PopupClosePolicy.close-on-click-outside;
+        forward-focus: popup-fs;
 
-        Rectangle {
-            background: Theme.surface-popover;
-            border-radius: 14px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            drop-shadow-blur: 20px;
-            drop-shadow-color: Theme.shadow-popover;
-            drop-shadow-offset-y: 6px;
+        popup-fs := FocusScope {
+            focus-changed-event => {
+                root.popup-open = self.has-focus;
+            }
 
-            VerticalLayout {
-                padding: 4px;
-                spacing: 2px;
-
-                for item[idx] in root.model: Rectangle {
-                    height: 32px;
-                    border-radius: 10px;
-                    background: idx == root.current-index
-                        ? Theme.accent-soft
-                        : (ita.has-hover ? Theme.surface-container-high : transparent);
-
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 6px;
-
-                        Text {
-                            text: item;
-                            font-family: Theme.font-sans;
-                            font-size: 12.5px;
-                            font-weight: idx == root.current-index ? 600 : 400;
-                            color: idx == root.current-index ? Theme.accent-text : Theme.text-primary;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        if idx == root.current-index: VecIcon {
-                            path-data: "M5 12l5 5L20 7";
-                            icon-size: 13px;
-                            stroke-w: 2.1px;
-                            icon-color: Theme.accent-text;
-                            y: (parent.height - self.height) / 2;
-                        }
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    if root.model.length > 0 {
+                        root.highlighted-index = min(root.model.length - 1, root.highlighted-index + 1);
                     }
+                    return accept;
+                } else if event.text == Key.UpArrow {
+                    if root.model.length > 0 {
+                        root.highlighted-index = max(0, root.highlighted-index - 1);
+                    }
+                    return accept;
+                } else if event.text == Key.Home {
+                    root.highlighted-index = 0;
+                    return accept;
+                } else if event.text == Key.End {
+                    if root.model.length > 0 {
+                        root.highlighted-index = root.model.length - 1;
+                    }
+                    return accept;
+                } else if event.text == Key.Return || event.text == Key.Space {
+                    root.select-index(root.highlighted-index);
+                    root.popup-open = false;
+                    popup.close();
+                    fs.focus();
+                    return accept;
+                } else if event.text == Key.Escape {
+                    root.popup-open = false;
+                    popup.close();
+                    fs.focus();
+                    return accept;
+                }
+                return reject;
+            }
 
-                    ita := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.current-index = idx;
-                            root.selected(idx);
-                            popup.close();
+            Rectangle {
+                background: Theme.surface-popover;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 20px;
+                drop-shadow-color: Theme.shadow-popover;
+                drop-shadow-offset-y: 6px;
+
+                VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+
+                    for item[idx] in root.model: Rectangle {
+                        height: 32px;
+                        border-radius: 10px;
+                        background: idx == root.current-index
+                            ? Theme.accent-soft
+                            : ((ita.has-hover || idx == root.highlighted-index) ? Theme.surface-container-high : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            Text {
+                                text: item;
+                                font-family: Theme.font-sans;
+                                font-size: 12.5px;
+                                font-weight: idx == root.current-index ? 600 : 400;
+                                color: idx == root.current-index ? Theme.accent-text : Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if idx == root.current-index: VecIcon {
+                                path-data: "M5 12l5 5L20 7";
+                                icon-size: 13px;
+                                stroke-w: 2.1px;
+                                icon-color: Theme.accent-text;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        ita := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.select-index(idx);
+                                root.popup-open = false;
+                                popup.close();
+                                fs.focus();
+                            }
                         }
                     }
                 }
@@ -260,8 +398,23 @@ export component AfCheckBox inherits Rectangle {
 
     height: 28px;
     border-radius: 8px;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
     background: ta.has-hover && root.enabled ? Theme.surface-container-high : transparent;
     opacity: root.enabled ? 1.0 : 0.45;
+    forward-focus: fs;
+
+    accessible-role: checkbox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
 
     animate background { duration: 110ms; easing: ease-out; }
 
@@ -277,7 +430,7 @@ export component AfCheckBox inherits Rectangle {
             y: (parent.height - self.height) / 2;
             background: root.checked ? Theme.accent : Theme.surface-container-low;
             border-width: root.checked ? 0px : 1.5px;
-            border-color: ta.has-hover && root.enabled ? Theme.accent-focus : Theme.border-strong;
+            border-color: (ta.has-hover || fs.has-focus) && root.enabled ? Theme.accent-focus : Theme.border-strong;
 
             animate background { duration: 110ms; easing: ease-out; }
             animate border-color { duration: 110ms; easing: ease-out; }
@@ -299,6 +452,19 @@ export component AfCheckBox inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
         }
     }
 
@@ -306,6 +472,7 @@ export component AfCheckBox inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
+            fs.focus();
             root.checked = !root.checked;
             root.toggled(root.checked);
         }
@@ -317,6 +484,7 @@ export component AfScrollView inherits Rectangle {
     in property <length> content-width: self.width;
     in property <length> content-height: self.height;
     in property <bool> show-h-scrollbar: false;
+    in property <bool> pan-enabled: false;
     out property <length> visible-width: f.width;
     out property <length> visible-height: f.height;
     in-out property <length> viewport-y <=> f.content-y;
@@ -347,6 +515,30 @@ export component AfScrollView inherits Rectangle {
         interactive: false;
 
         @children
+    }
+
+    // Hand-tool drag panning overlay (sits below scrollbar thumbs so scrollbars stay draggable)
+    if root.pan-enabled: TouchArea {
+        property <length> drag-start-x: 0px;
+        property <length> drag-start-y: 0px;
+        property <length> drag-start-vx: 0px;
+        property <length> drag-start-vy: 0px;
+        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                self.drag-start-x = self.mouse-x;
+                self.drag-start-y = self.mouse-y;
+                self.drag-start-vx = f.content-x;
+                self.drag-start-vy = f.content-y;
+            }
+        }
+        moved => {
+            if self.pressed {
+                f.content-x = max(-root.max-scroll-x, min(0px, self.drag-start-vx + (self.mouse-x - self.drag-start-x)));
+                f.content-y = max(-root.max-scroll-y, min(0px, self.drag-start-vy + (self.mouse-y - self.drag-start-y)));
+            }
+        }
     }
 
     // Vertical slim overlay scrollbar thumb
@@ -458,9 +650,21 @@ export component IconBtn inherits Rectangle {
             ? (root.danger-active ? Theme.danger-soft : Theme.accent-soft)
             : (ta.pressed ? Theme.surface-container-highest
                 : (ta.has-hover && root.enabled-btn ? Theme.surface-container-high : transparent)));
-    border-width: root.active && root.danger-active ? 1px : 0px;
-    border-color: root.active && root.danger-active ? Theme.danger.with-alpha(0.45) : transparent;
+    border-width: fs.has-focus ? 1.5px : (root.active && root.danger-active ? 1px : 0px);
+    border-color: fs.has-focus
+        ? (root.accent-filled ? Theme.text-primary : Theme.accent-focus)
+        : (root.active && root.danger-active ? Theme.danger.with-alpha(0.45) : transparent);
     opacity: root.enabled-btn ? 1.0 : 0.38;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-enabled: root.enabled-btn;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if root.enabled-btn {
+            root.clicked();
+        }
+    }
 
     animate background { duration: 120ms; easing: ease-out; }
 
@@ -489,6 +693,18 @@ export component IconBtn inherits Rectangle {
                     ? (root.danger-active ? Theme.danger-text : Theme.accent-text)
                     : (ta.has-hover && root.enabled-btn ? Theme.text-primary : Theme.text-secondary));
             vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled-btn;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
 
@@ -519,10 +735,22 @@ export component PrimaryBtn inherits Rectangle {
         : root.ghost ? (ta.pressed ? Theme.surface-container-highest : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high))
         : root.danger ? (ta.pressed ? Theme.danger-pressed : (ta.has-hover ? Theme.danger-hover : Theme.danger))
         : (ta.pressed ? Theme.accent-pressed : (ta.has-hover ? Theme.accent-hover : Theme.accent));
-    border-width: root.ghost ? 1px : (root.danger-soft ? 1px : 0px);
-    border-color: root.danger-soft ? Theme.danger.with-alpha(0.35)
-        : (ta.has-hover ? Theme.border-strong : Theme.border-default);
+    border-width: fs.has-focus ? 1.5px : (root.ghost ? 1px : (root.danger-soft ? 1px : 0px));
+    border-color: fs.has-focus
+        ? ((root.ghost || root.danger-soft) ? Theme.accent-focus : Theme.text-primary)
+        : (root.danger-soft ? Theme.danger.with-alpha(0.35)
+            : (ta.has-hover ? Theme.border-strong : Theme.border-default));
     opacity: root.enabled-btn ? 1.0 : 0.45;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-enabled: root.enabled-btn;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if root.enabled-btn {
+            root.clicked();
+        }
+    }
 
     animate background { duration: 120ms; easing: ease-out; }
     animate border-color { duration: 120ms; easing: ease-out; }
@@ -555,13 +783,28 @@ export component PrimaryBtn inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled-btn;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
 
     ta := TouchArea {
         enabled: root.enabled-btn;
         mouse-cursor: root.enabled-btn ? pointer : default;
-        clicked => { root.clicked(); }
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
     }
 }
 
@@ -594,7 +837,12 @@ export component MenuItemRow inherits Rectangle {
 
     height: root.separator ? 9px : 34px;
     border-radius: 12px;
-    background: !root.separator && ta.has-hover ? Theme.surface-container-high : transparent;
+    border-width: (!root.separator && fs.has-focus) ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
+    background: !root.separator && (ta.has-hover || fs.has-focus) ? Theme.surface-container-high : transparent;
+    forward-focus: fs;
+
+    accessible-role: none;
 
     animate background { duration: 100ms; easing: ease-out; }
 
@@ -610,6 +858,9 @@ export component MenuItemRow inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 12px;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
 
         Text {
             text: root.label;
@@ -620,6 +871,7 @@ export component MenuItemRow inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+            accessible-role: none;
         }
         if root.shortcut != "": Text {
             text: root.shortcut;
@@ -628,6 +880,18 @@ export component MenuItemRow inherits Rectangle {
             font-weight: 400;
             color: Theme.text-muted;
             vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: !root.separator;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
 
@@ -656,8 +920,15 @@ export component ToolRowCard inherits Rectangle {
 
     height: 52px;
     border-radius: Theme.radius-md;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
     background: ta.pressed ? Theme.surface-container-highest
-        : (ta.has-hover ? Theme.surface-container-high : transparent);
+        : ((ta.has-hover || fs.has-focus) ? Theme.surface-container-high : transparent);
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
 
     animate background { duration: 110ms; easing: ease-out; }
 
@@ -670,7 +941,7 @@ export component ToolRowCard inherits Rectangle {
             width: 34px;
             height: 34px;
             border-radius: 17px;
-            background: ta.has-hover ? Theme.icon-well-hover : Theme.icon-well;
+            background: (ta.has-hover || fs.has-focus) ? Theme.icon-well-hover : Theme.icon-well;
             y: (parent.height - self.height) / 2;
 
             animate background { duration: 120ms; easing: ease-out; }
@@ -678,7 +949,7 @@ export component ToolRowCard inherits Rectangle {
             VecIcon {
                 path-data: root.icon-path;
                 icon-size: 15px;
-                icon-color: ta.has-hover ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
+                icon-color: (ta.has-hover || fs.has-focus) ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
             }
         }
 
@@ -695,6 +966,7 @@ export component ToolRowCard inherits Rectangle {
                 font-weight: 500;
                 color: Theme.text-primary;
                 overflow: elide;
+                accessible-role: none;
             }
             Text {
                 text: root.desc;
@@ -703,14 +975,25 @@ export component ToolRowCard inherits Rectangle {
                 font-weight: 400;
                 color: Theme.text-muted;
                 overflow: elide;
+                accessible-role: none;
             }
         }
 
-        if ta.has-hover: VecIcon {
+        if ta.has-hover || fs.has-focus: VecIcon {
             path-data: "M9 18l6-6-6-6";
             icon-size: 14px;
             icon-color: Theme.text-muted;
             y: (parent.height - self.height) / 2;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
 
@@ -731,12 +1014,18 @@ export component QuickHomeCard inherits Rectangle {
     horizontal-stretch: 1;
     border-radius: Theme.radius-xl;
     background: ta.pressed ? Theme.surface-container-highest
-        : (ta.has-hover ? Theme.surface-container-high : Theme.surface-container);
-    border-width: 1px;
-    border-color: ta.has-hover ? Theme.border-strong : Theme.border-hairline;
+        : ((ta.has-hover || fs.has-focus) ? Theme.surface-container-high : Theme.surface-container);
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus ? Theme.accent-focus
+        : (ta.has-hover ? Theme.border-strong : Theme.border-hairline);
     drop-shadow-blur: 14px;
     drop-shadow-color: Theme.shadow-island;
     drop-shadow-offset-y: 2px;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
 
     animate background { duration: 120ms; easing: ease-out; }
     animate border-color { duration: 120ms; easing: ease-out; }
@@ -750,14 +1039,14 @@ export component QuickHomeCard inherits Rectangle {
             width: 34px;
             height: 34px;
             border-radius: 17px;
-            background: ta.has-hover ? Theme.icon-well-hover : Theme.icon-well;
+            background: (ta.has-hover || fs.has-focus) ? Theme.icon-well-hover : Theme.icon-well;
 
             animate background { duration: 120ms; easing: ease-out; }
 
             VecIcon {
                 path-data: root.icon-path;
                 icon-size: 16px;
-                icon-color: ta.has-hover ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
+                icon-color: (ta.has-hover || fs.has-focus) ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
             }
         }
 
@@ -770,6 +1059,7 @@ export component QuickHomeCard inherits Rectangle {
                 font-weight: 600;
                 color: Theme.text-primary;
                 overflow: elide;
+                accessible-role: none;
             }
             Text {
                 text: root.subtitle;
@@ -778,7 +1068,18 @@ export component QuickHomeCard inherits Rectangle {
                 font-weight: 400;
                 color: Theme.text-muted;
                 wrap: word-wrap;
+                accessible-role: none;
             }
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
 
@@ -813,9 +1114,16 @@ export component SegmentedViewPill inherits Rectangle {
             height: 28px;
             width: root.compact ? 30px : sl.preferred-width + 20px;
             border-radius: 14px;
+            border-width: seg-fs.has-focus ? 1.5px : 0px;
+            border-color: Theme.accent-focus;
             background: root.current-mode == seg.id
                 ? Theme.accent-soft
-                : (sta.has-hover ? Theme.surface-container-high : transparent);
+                : ((sta.has-hover || seg-fs.has-focus) ? Theme.surface-container-high : transparent);
+            forward-focus: seg-fs;
+
+            accessible-role: button;
+            accessible-label: seg.label;
+            accessible-action-default => { root.mode-selected(seg.id); }
 
             animate background { duration: 120ms; easing: ease-out; }
 
@@ -838,6 +1146,17 @@ export component SegmentedViewPill inherits Rectangle {
                     font-weight: root.current-mode == seg.id ? 600 : 500;
                     color: root.current-mode == seg.id ? Theme.accent-text : (sta.has-hover ? Theme.text-primary : Theme.text-secondary);
                     vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            seg-fs := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Space || event.text == Key.Return {
+                        root.mode-selected(seg.id);
+                        return accept;
+                    }
+                    return reject;
                 }
             }
 

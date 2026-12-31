@@ -8,8 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::Result;
-use crate::object::{format_number, Object, Ref, Stream};
+use crate::error::{Error, Result};
+use crate::object::{format_number, name_str_to_bytes, Object, Ref, Stream};
+use crate::parser::{read_xref_summary, XrefEntry};
+use crate::security::SecurityHandler;
 
 /// Serialise any object to PDF syntax.
 pub fn write_object(obj: &Object, out: &mut Vec<u8>) {
@@ -70,7 +72,8 @@ fn write_string(bytes: &[u8], out: &mut Vec<u8>) {
 
 fn write_name(name: &str, out: &mut Vec<u8>) {
     out.push(b'/');
-    for &b in name.as_bytes() {
+    let bytes = name_str_to_bytes(name);
+    for &b in bytes.as_ref() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'*' | b'$' | b'@') {
             out.push(b);
         } else {
@@ -107,6 +110,12 @@ pub struct IncrementalWriter<'a> {
     pub freed: Vec<u32>,
     /// Highest object number in use.
     pub size: u32,
+    /// Optional explicit generation overrides for replacement objects.
+    generations: BTreeMap<u32, u16>,
+    /// Preserved `/Encrypt` trailer entry, if present in the base trailer.
+    encrypt_entry: Option<Object>,
+    /// Optional active security handler used to encrypt replacement objects.
+    security: Option<SecurityHandler>,
 }
 
 impl<'a> IncrementalWriter<'a> {
@@ -123,10 +132,37 @@ impl<'a> IncrementalWriter<'a> {
             trailer: t,
             freed: Vec::new(),
             size,
+            generations: BTreeMap::new(),
+            encrypt_entry: trailer.get("Encrypt").cloned(),
+            security: None,
         }
     }
 
+    /// Attach the active [`SecurityHandler`] so replacement objects written to
+    /// an encrypted document are encrypted and `/Encrypt` is preserved.
+    pub fn with_security(mut self, sec: SecurityHandler) -> Self {
+        self.security = Some(sec);
+        self
+    }
+
+    /// Attach the active [`SecurityHandler`] in place.
+    pub fn set_security(&mut self, sec: SecurityHandler) {
+        self.security = Some(sec);
+    }
+
+    /// Override the generation number emitted for object `num`.
+    pub fn set_generation(&mut self, num: u32, gen: u16) {
+        self.generations.insert(num, gen);
+    }
+
+    /// Replace an existing indirect object while preserving its generation.
+    pub fn put_ref(&mut self, r: Ref, obj: Object) {
+        self.generations.insert(r.num, r.gen);
+        self.put(r.num, obj);
+    }
+
     pub fn put(&mut self, num: u32, obj: Object) {
+        self.freed.retain(|&n| n != num);
         self.changed.insert(num, obj);
         if num + 1 > self.size {
             self.size = num + 1;
@@ -137,17 +173,57 @@ impl<'a> IncrementalWriter<'a> {
     pub fn allocate(&mut self, obj: Object) -> Ref {
         let num = self.size;
         self.size += 1;
+        self.freed.retain(|&n| n != num);
+        self.generations.insert(num, 0);
         self.changed.insert(num, obj);
         Ref::new(num, 0)
     }
 
     pub fn free(&mut self, num: u32) {
-        self.freed.push(num);
+        self.changed.remove(&num);
+        self.generations.remove(&num);
+        if !self.freed.contains(&num) {
+            self.freed.push(num);
+        }
     }
 
     /// Produce the complete new file bytes.
     pub fn finish(&self) -> Result<Vec<u8>> {
-        let prev_startxref = find_startxref(self.base).unwrap_or(0);
+        let Some(prev_startxref) = find_startxref(self.base) else {
+            return Err(Error::Unsupported(
+                "cannot incrementally save PDF without startxref; rebuild required".into(),
+            ));
+        };
+        if prev_startxref as usize >= self.base.len() {
+            return Err(Error::Unsupported(
+                "cannot incrementally save PDF with out-of-range startxref; rebuild required".into(),
+            ));
+        }
+        let Some((base_xref, base_trailer)) = read_xref_summary(self.base) else {
+            return Err(Error::Unsupported(
+                "cannot incrementally save PDF with unreadable cross-reference section; rebuild required".into(),
+            ));
+        };
+
+        let encrypt_entry = self
+            .encrypt_entry
+            .clone()
+            .or_else(|| base_trailer.get("Encrypt").cloned());
+        if encrypt_entry.is_some() && self.security.is_none() {
+            return Err(Error::Unsupported(
+                "cannot incrementally save encrypted document without active security handler".into(),
+            ));
+        }
+        if encrypt_entry.is_none() && self.security.is_some() {
+            return Err(Error::Unsupported(
+                "cannot attach security handler via incremental save; rebuild required".into(),
+            ));
+        }
+        let encrypt_num = encrypt_entry.as_ref().and_then(|o| match o {
+            Object::Ref(r) => Some(r.num),
+            _ => None,
+        });
+
         let mut out = Vec::with_capacity(self.base.len() + 64 * 1024);
         out.extend_from_slice(self.base);
         // A trailing newline keeps the previous token stream well-formed.
@@ -155,43 +231,79 @@ impl<'a> IncrementalWriter<'a> {
             out.push(b'\n');
         }
 
-        let mut offsets: BTreeMap<u32, u64> = BTreeMap::new();
+        // Maintain strictly one final state per object number (replacement wins
+        // if caller mutated `pub changed` and `pub freed` directly).
+        let mut entries: BTreeMap<u32, Option<(u64, u16)>> = BTreeMap::new();
+        for &num in &self.freed {
+            entries.insert(num, None);
+        }
+
         for (num, obj) in &self.changed {
-            offsets.insert(*num, out.len() as u64);
-            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
-            write_object(obj, &mut out);
+            let gen = self
+                .generations
+                .get(num)
+                .copied()
+                .or_else(|| match base_xref.get(num) {
+                    Some(XrefEntry::InFile { gen, .. }) => Some(*gen),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let body = match (&self.security, Some(*num) != encrypt_num) {
+                (Some(sec), true) => crate::build::encrypt_object(obj, sec, *num, gen)?,
+                _ => obj.clone(),
+            };
+            entries.insert(*num, Some((out.len() as u64, gen)));
+            out.extend_from_slice(format!("{num} {gen} obj\n").as_bytes());
+            write_object(&body, &mut out);
             out.extend_from_slice(b"\nendobj\n");
         }
 
         let xref_pos = out.len() as u64;
-        // Group free and in-use entries into contiguous subsections.
-        let mut sections: BTreeMap<u32, Vec<(u32, Option<u64>)>> = BTreeMap::new();
-        for num in &self.freed {
-            sections.entry(*num).or_default().push((*num, None));
-        }
-        for (num, off) in &offsets {
-            sections.entry(*num).or_default().push((*num, Some(*off)));
-        }
-
         out.extend_from_slice(b"xref\n");
-        for (start, entries) in &sections {
-            out.extend_from_slice(format!("{} {}\n", start, entries.len()).as_bytes());
-            for (_, off) in entries {
-                match off {
-                    Some(o) => out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes()),
-                    None => out.extend_from_slice(b"0000000000 00001 f \n"),
+        // Group contiguous object numbers into well-formed xref subsections.
+        let mut iter = entries.into_iter().peekable();
+        while let Some((start, first_val)) = iter.next() {
+            let mut run = vec![(start, first_val)];
+            let mut expected = start.checked_add(1);
+            while let (Some(exp), Some(&(next_num, _))) = (expected, iter.peek()) {
+                if next_num == exp {
+                    run.push(iter.next().unwrap());
+                    expected = exp.checked_add(1);
+                } else {
+                    break;
+                }
+            }
+            out.extend_from_slice(format!("{} {}\n", start, run.len()).as_bytes());
+            for (num, val) in run {
+                match val {
+                    Some((o, gen)) => {
+                        out.extend_from_slice(format!("{o:010} {gen:05} n \n").as_bytes());
+                    }
+                    None => {
+                        let free_gen = match base_xref.get(&num) {
+                            Some(XrefEntry::InFile { gen, .. }) => gen.saturating_add(1),
+                            _ => 1,
+                        };
+                        out.extend_from_slice(format!("0000000000 {free_gen:05} f \n").as_bytes());
+                    }
                 }
             }
         }
 
         let mut trailer = self.trailer.clone();
+        if let Some(enc) = encrypt_entry {
+            trailer.insert("Encrypt".into(), enc);
+        }
+        if !trailer.contains_key("ID") {
+            if let Some(id) = base_trailer.get("ID") {
+                trailer.insert("ID".into(), id.clone());
+            }
+        }
         trailer.insert("Size".into(), Object::Int(self.size as i64));
         trailer.insert("Prev".into(), Object::Int(prev_startxref as i64));
         out.extend_from_slice(b"trailer\n");
         write_object(&Object::Dict(trailer), &mut out);
-        out.extend_from_slice(
-            format!("\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
-        );
+        out.extend_from_slice(format!("\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes());
         Ok(out)
     }
 }
@@ -240,5 +352,124 @@ mod tests {
         let doc = crate::parser::Document::from_bytes(out).unwrap();
         assert_eq!(doc.object_count(), 5);
         assert!(doc.catalog_ref().is_some());
+    }
+
+    #[test]
+    fn write_name_emits_original_non_utf8_bytes() {
+        let name = crate::object::name_string_from_bytes(&[b'F', 0xE9]);
+        let mut buf = Vec::new();
+        write_name(&name, &mut buf);
+        assert_eq!(buf, b"/F#E9");
+        let name2 = crate::object::name_string_from_bytes(&[b'F', 0xEA]);
+        buf.clear();
+        write_name(&name2, &mut buf);
+        assert_eq!(buf, b"/F#EA");
+    }
+
+    #[test]
+    fn incremental_writer_rejects_missing_startxref() {
+        let original = crate::parser::tests::minimal_pdf();
+        let cut = original
+            .windows(4)
+            .position(|w| w == b"xref")
+            .unwrap();
+        let repaired = &original[..cut];
+        let mut trailer = Dict::new();
+        trailer.insert("Root".into(), Object::Ref(Ref::new(1, 0)));
+        let mut w = IncrementalWriter::new(repaired, &trailer, 6);
+        w.put(5, Object::dict([("Type", Object::name("Font"))]));
+        assert!(matches!(w.finish(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn incremental_writer_preserves_existing_generation() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Info 2 1 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 1 obj\n<< /Title (Old) >>\nendobj\n");
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 3\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00001 n \ntrailer\n<< /Size 3 /Root 1 0 R /Info 2 1 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = crate::parser::Document::from_bytes(pdf.clone()).unwrap();
+        let mut w = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), 3);
+        w.put(2, Object::dict([("Title", Object::Str(b"New".to_vec()))]));
+        let out = w.finish().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("2 1 obj\n"), "replacement header must keep gen 1");
+        assert!(text.contains("00001 n \n"), "xref entry must keep gen 1");
+        let reopened = crate::parser::Document::from_bytes(out).unwrap();
+        assert_eq!(
+            reopened.get_ref(Ref::new(2, 1)).unwrap().get("Title"),
+            Some(&Object::Str(b"New".to_vec()))
+        );
+        assert_eq!(reopened.get_ref(Ref::new(2, 0)).unwrap(), Object::Null);
+    }
+
+    #[test]
+    fn incremental_writer_encrypts_or_rejects_encrypted_documents() {
+        let mut b = crate::build::PdfBuilder::new();
+        let root = b.add(Object::dict([("Type", Object::name("Catalog"))]));
+        let info = b.add(Object::dict([("Title", Object::Str(b"Old".to_vec()))]));
+        b.root = Some(root);
+        b.info = Some(info);
+        b.id0 = b"0123456789abcdef".to_vec();
+        b.id1 = b"0123456789abcdef".to_vec();
+        let sec = SecurityHandler::new_aes256(
+            "pw",
+            "owner",
+            crate::security::permissions::ALL,
+            &b.id0,
+        );
+        let enc_pdf = b.finish_encrypted(&sec).unwrap();
+        let doc = crate::parser::Document::from_bytes_with_password(enc_pdf, b"pw").unwrap();
+
+        // Without security handler, incremental save must refuse rather than leak plaintext.
+        let mut w_no_sec = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), 4);
+        w_no_sec.put(info.num, Object::dict([("Title", Object::Str(b"SecretNew".to_vec()))]));
+        assert!(matches!(w_no_sec.finish(), Err(Error::Unsupported(_))));
+
+        // With active security handler, replacement must be encrypted and reopen cleanly.
+        let mut w = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), 4)
+            .with_security(doc.security().unwrap().clone());
+        w.put(info.num, Object::dict([("Title", Object::Str(b"SecretNew".to_vec()))]));
+        let out = w.finish().unwrap();
+        let raw_hex = b"5365637265744E6577"; // "SecretNew"
+        assert!(!out.windows(raw_hex.len()).any(|w| w == raw_hex));
+        let reopened = crate::parser::Document::from_bytes_with_password(out, b"pw").unwrap();
+        assert_eq!(
+            reopened.get_ref(info).unwrap().get("Title"),
+            Some(&Object::Str(b"SecretNew".to_vec()))
+        );
+    }
+
+    #[test]
+    fn incremental_writer_keeps_put_and_free_mutually_exclusive() {
+        let original = crate::parser::tests::minimal_pdf();
+        let mut trailer = Dict::new();
+        trailer.insert("Root".into(), Object::Ref(Ref::new(1, 0)));
+        let mut w = IncrementalWriter::new(&original, &trailer, 6);
+        w.put(5, Object::dict([("Type", Object::name("Font"))]));
+        w.free(5);
+        let out = w.finish().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        let xref_tail = text.rsplit("\nxref\n").next().unwrap();
+        assert!(xref_tail.starts_with("5 1\n"), "got xref tail: {xref_tail}");
+        assert!(xref_tail.contains("0000000000 00001 f \n"));
+
+        // Later put removes free entry.
+        let mut w2 = IncrementalWriter::new(&original, &trailer, 6);
+        w2.free(5);
+        w2.put(5, Object::dict([("Type", Object::name("Font"))]));
+        let out2 = w2.finish().unwrap();
+        let text2 = String::from_utf8_lossy(&out2);
+        let xref_tail2 = text2.rsplit("\nxref\n").next().unwrap();
+        assert!(xref_tail2.starts_with("5 1\n"), "got xref tail: {xref_tail2}");
+        assert!(xref_tail2.contains("00000 n \n"));
     }
 }

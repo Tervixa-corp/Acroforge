@@ -9,7 +9,7 @@
 //! other.
 
 use acroforge_cos::{permissions, Document, Error, Result, SecurityHandler};
-use acroforge_ops::{assemble, assemble_encrypted, Plan};
+use acroforge_ops::{assemble_encrypted, assemble_unencrypted, Plan};
 
 /// What a reader is allowed to do once the file is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub fn remove_protection(doc: &Document) -> Result<Vec<u8>> {
     if plan.is_empty() {
         return Err(Error::Unsupported("document has no pages".into()));
     }
-    assemble(&[doc], &plan)
+    assemble_unencrypted(&[doc], &plan)
 }
 
 /// A plain-language description of the document's protection, for the UI.
@@ -277,5 +277,39 @@ mod tests {
         assert!(info.encrypted);
         assert!(!info.opens_without_password);
         assert!(!info.allows(permissions::MODIFY));
+    }
+
+    #[test]
+    fn protection_changes_preserve_forms_and_attachments() {
+        let base = Document::from_bytes(blank_document()).unwrap();
+        let with_field = crate::advanced::create_text_field(
+            &base,
+            0,
+            "Email",
+            [72.0, 200.0, 240.0, 224.0],
+            "qa@tervixa.in",
+        )
+        .unwrap();
+        let with_att = crate::advanced::add_attachment(
+            &Document::from_bytes(with_field).unwrap(),
+            "note.txt",
+            b"preserve me",
+            "Test attachment",
+        )
+        .unwrap();
+        let src = Document::from_bytes(with_att).unwrap();
+        assert_eq!(crate::forms::read_fields(&src).unwrap().len(), 1);
+        assert_eq!(crate::advanced::list_attachments(&src).len(), 1);
+
+        let enc = protect(&src, "pw", "owner", Permissions::default(), Strength::Aes128).unwrap();
+        let enc_doc = Document::from_bytes_with_password(enc, b"pw").unwrap();
+        assert_eq!(crate::forms::read_fields(&enc_doc).unwrap().len(), 1);
+        assert_eq!(crate::advanced::list_attachments(&enc_doc).len(), 1);
+
+        let plain = remove_protection(&enc_doc).unwrap();
+        let plain_doc = Document::from_bytes(plain).unwrap();
+        assert!(plain_doc.security().is_none());
+        assert_eq!(crate::forms::read_fields(&plain_doc).unwrap().len(), 1);
+        assert_eq!(crate::advanced::list_attachments(&plain_doc).len(), 1);
     }
 }

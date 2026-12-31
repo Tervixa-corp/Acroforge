@@ -47,6 +47,15 @@ pub fn next_obj_num(doc: &Document) -> u32 {
         .max(1)
 }
 
+/// Create an [`IncrementalWriter`] preserving encryption when `doc` is protected.
+pub(crate) fn incremental_writer_for(doc: &Document) -> IncrementalWriter<'_> {
+    let mut w = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    if let Some(sec) = doc.security() {
+        w.set_security(sec.clone());
+    }
+    w
+}
+
 /// Set any page boundary box (`MediaBox`, `CropBox`, `BleedBox`, `TrimBox`, `ArtBox`).
 pub fn set_page_box(
     doc: &Document,
@@ -55,7 +64,7 @@ pub fn set_page_box(
     rect: Rect,
 ) -> Result<Vec<u8>> {
     let nodes = collect_pages(doc)?;
-    let mut w = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut w = incremental_writer_for(doc);
     let mut touched = 0usize;
     let normalized = [
         rect[0].min(rect[2]),
@@ -166,14 +175,81 @@ pub fn pdf_escape_ascii(text: &str) -> String {
 }
 
 /// Convert display-space coordinates `(x, y)` (top-left origin, Y down) to PDF user space.
+///
+/// Accounts for page rotation and `/UserUnit` scaling so this is the exact
+/// inverse of `render::PageInfo::base_matrix(1.0)`.
 pub fn display_to_user(node: &PageNode, dx: f64, dy: f64) -> (f64, f64) {
     let [x0, y0, x1, y1] = node.crop_box();
+    let u = node.user_unit();
+    let dx = dx / u;
+    let dy = dy / u;
     match node.rotate() {
         90 => (x0 + dy, y0 + dx),
         180 => (x1 - dx, y0 + dy),
         270 => (x1 - dy, y1 - dx),
         _ => (x0 + dx, y1 - dy),
     }
+}
+
+/// Basis vectors `(a, b, c, d)` for a PDF text matrix `a b c d tx ty Tm` so
+/// baselines run left-to-right and ascenders point up in display space.
+fn display_text_axes(node: &PageNode) -> (f64, f64, f64, f64) {
+    match node.rotate() {
+        90 => (0.0, 1.0, -1.0, 0.0),
+        180 => (-1.0, 0.0, 0.0, -1.0),
+        270 => (0.0, -1.0, 1.0, 0.0),
+        _ => (1.0, 0.0, 0.0, 1.0),
+    }
+}
+
+/// Append a page's existing `/Contents` streams to `parts`, flattening indirect arrays.
+fn push_existing_contents(doc: &Document, node: &PageNode, parts: &mut Vec<Object>) {
+    let Some(contents) = node.dict.get("Contents") else {
+        return;
+    };
+    match contents {
+        Object::Array(arr) => parts.extend(arr.iter().cloned()),
+        Object::Ref(r) => match doc.resolve(contents) {
+            Object::Array(arr) => parts.extend(arr),
+            Object::Stream(_) => parts.push(Object::Ref(*r)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn unique_resource_name(existing: &Dict, preferred: &str) -> String {
+    if !existing.contains_key(preferred) {
+        return preferred.to_string();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{preferred}_{n}");
+        if !existing.contains_key(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn today_iso_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    // Howard Hinnant's civil_from_days (exact Gregorian UTC calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// Read the raw decoded bytes of a page's `/Contents` streams.
@@ -212,7 +288,7 @@ pub fn apply_content_overlay(
 ) -> Result<Vec<u8>> {
     let nodes = collect_pages(doc)?;
     let total = nodes.len();
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = incremental_writer_for(doc);
     let mut touched = 0usize;
 
     // Allocate shared extra fonts and ExtGStates once for all affected pages.
@@ -244,11 +320,7 @@ pub fn apply_content_overlay(
             parts.push(Object::Ref(overlay_ref));
         }
         parts.push(Object::Ref(save_ref));
-        match node.dict.get("Contents") {
-            Some(Object::Array(arr)) => parts.extend(arr.iter().cloned()),
-            Some(Object::Ref(r)) => parts.push(Object::Ref(*r)),
-            _ => {}
-        }
+        push_existing_contents(doc, node, &mut parts);
         parts.push(Object::Ref(restore_ref));
         if !prepend {
             parts.push(Object::Ref(overlay_ref));
@@ -283,6 +355,114 @@ pub fn apply_content_overlay(
                 for (name, r) in &gs_refs {
                     gstates.insert(name.clone(), Object::Ref(*r));
                 }
+                resources.insert("ExtGState".into(), Object::Dict(gstates));
+            }
+            let res_ref = writer.allocate(Object::Dict(resources));
+            page_dict.insert("Resources".into(), Object::Ref(res_ref));
+        }
+
+        writer.put(page_ref.num, Object::Dict(page_dict));
+        touched += 1;
+    }
+
+    if touched == 0 {
+        return Err(Error::Unsupported("no pages were updated".into()));
+    }
+    writer.finish()
+}
+
+/// Like [`apply_content_overlay`], but allocates collision-free `Font` and
+/// `ExtGState` names per page so existing resource bindings are never replaced.
+pub fn apply_content_overlay_with_names(
+    doc: &Document,
+    target_pages: &[usize],
+    make_stream: impl Fn(
+        usize,
+        &PageNode,
+        usize,
+        &BTreeMap<String, String>,
+        &BTreeMap<String, String>,
+    ) -> Vec<u8>,
+    prepend: bool,
+    extra_fonts: &BTreeMap<String, Object>,
+    extra_extgstates: &BTreeMap<String, Object>,
+) -> Result<Vec<u8>> {
+    let nodes = collect_pages(doc)?;
+    let total = nodes.len();
+    let mut writer = incremental_writer_for(doc);
+    let mut touched = 0usize;
+
+    let mut font_refs: Vec<(String, Ref)> = Vec::new();
+    for (name, obj) in extra_fonts {
+        font_refs.push((name.clone(), writer.allocate(obj.clone())));
+    }
+    let mut gs_refs: Vec<(String, Ref)> = Vec::new();
+    for (name, obj) in extra_extgstates {
+        gs_refs.push((name.clone(), writer.allocate(obj.clone())));
+    }
+
+    for &idx in target_pages {
+        let Some(node) = nodes.get(idx) else { continue };
+        let Some(page_ref) = node.r else { continue };
+
+        let mut resources = node
+            .effective("Resources")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let mut fonts = resources
+            .get("Font")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let mut gstates = resources
+            .get("ExtGState")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+
+        let mut assigned_fonts = BTreeMap::new();
+        for (preferred, r) in &font_refs {
+            let actual = unique_resource_name(&fonts, preferred);
+            fonts.insert(actual.clone(), Object::Ref(*r));
+            assigned_fonts.insert(preferred.clone(), actual);
+        }
+        let mut assigned_gs = BTreeMap::new();
+        for (preferred, r) in &gs_refs {
+            let actual = unique_resource_name(&gstates, preferred);
+            gstates.insert(actual.clone(), Object::Ref(*r));
+            assigned_gs.insert(preferred.clone(), actual);
+        }
+
+        let overlay = make_stream(idx, node, total, &assigned_fonts, &assigned_gs);
+        if overlay.is_empty() {
+            continue;
+        }
+        let overlay_ref = writer.allocate(Object::Stream(Stream::new(Dict::new(), overlay)));
+
+        let save_ref = writer.allocate(Object::Stream(Stream::new(Dict::new(), b"q\n".to_vec())));
+        let restore_ref =
+            writer.allocate(Object::Stream(Stream::new(Dict::new(), b"\nQ\n".to_vec())));
+
+        let mut parts: Vec<Object> = Vec::new();
+        if prepend {
+            parts.push(Object::Ref(overlay_ref));
+        }
+        parts.push(Object::Ref(save_ref));
+        push_existing_contents(doc, node, &mut parts);
+        parts.push(Object::Ref(restore_ref));
+        if !prepend {
+            parts.push(Object::Ref(overlay_ref));
+        }
+
+        let mut page_dict = node.dict.clone();
+        page_dict.insert("Contents".into(), Object::Array(parts));
+
+        if !font_refs.is_empty() || !gs_refs.is_empty() {
+            if !font_refs.is_empty() {
+                resources.insert("Font".into(), Object::Dict(fonts));
+            }
+            if !gs_refs.is_empty() {
                 resources.insert("ExtGState".into(), Object::Dict(gstates));
             }
             let res_ref = writer.allocate(Object::Dict(resources));
@@ -372,26 +552,30 @@ pub fn add_watermark(doc: &Document, opts: &WatermarkOptions) -> Result<Vec<u8>>
     let mut gs = BTreeMap::new();
     gs.insert("AFWmGS".into(), alpha_gstate(opts.opacity));
 
-    let rad = opts.angle_deg.to_radians();
-    let cos = rad.cos();
-    let sin = rad.sin();
     let fs = opts.font_size.clamp(6.0, 220.0);
     let escaped = pdf_escape_ascii(&opts.text);
-    let approx_w = opts.text.chars().count() as f64 * fs * 0.56;
     let (r, g, b) = opts.color;
 
-    apply_content_overlay(
+    apply_content_overlay_with_names(
         doc,
         &targets,
-        |_idx, node, _tot| {
+        |_idx, node, _tot, font_names, gs_names| {
+            let font_name = font_names.get("AFWm").map(String::as_str).unwrap_or("AFWm");
+            let gs_name = gs_names.get("AFWmGS").map(String::as_str).unwrap_or("AFWmGS");
             let [x0, y0, x1, y1] = node.crop_box();
+            let u = node.user_unit();
+            let fs_user = fs / u;
+            let rad = (opts.angle_deg + node.rotate() as f64).to_radians();
+            let cos = rad.cos();
+            let sin = rad.sin();
+            let approx_w = opts.text.chars().count() as f64 * fs_user * 0.56;
             let cx = (x0 + x1) * 0.5;
             let cy = (y0 + y1) * 0.5;
             // Shift origin back along the rotated text baseline so text centres on (cx, cy).
-            let tx = cx - (approx_w * 0.5) * cos + (fs * 0.35) * sin;
-            let ty = cy - (approx_w * 0.5) * sin - (fs * 0.35) * cos;
+            let tx = cx - (approx_w * 0.5) * cos + (fs_user * 0.35) * sin;
+            let ty = cy - (approx_w * 0.5) * sin - (fs_user * 0.35) * cos;
             format!(
-                "q\n/AFWmGS gs\n{r:.3} {g:.3} {b:.3} rg\nBT\n/AFWm {fs:.2} Tf\n{cos:.5} {sin:.5} {nsin:.5} {cos:.5} {tx:.2} {ty:.2} Tm\n({escaped}) Tj\nET\nQ\n",
+                "q\n/{gs_name} gs\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n{cos:.5} {sin:.5} {nsin:.5} {cos:.5} {tx:.2} {ty:.2} Tm\n({escaped}) Tj\nET\nQ\n",
                 nsin = -sin,
             )
             .into_bytes()
@@ -415,6 +599,8 @@ pub struct HeaderFooterOptions {
     pub margin_pts: f64,
     pub color: (f32, f32, f32),
     pub pages: Vec<usize>,
+    /// Explicit `{date}` value (e.g. `"2026-04-15"`); `None` uses the current UTC date.
+    pub date: Option<String>,
 }
 
 impl Default for HeaderFooterOptions {
@@ -430,15 +616,16 @@ impl Default for HeaderFooterOptions {
             margin_pts: 24.0,
             color: (0.25, 0.25, 0.30),
             pages: Vec::new(),
+            date: None,
         }
     }
 }
 
-fn expand_tokens(template: &str, page_1based: usize, total: usize) -> String {
+fn expand_tokens(template: &str, page_1based: usize, total: usize, date: &str) -> String {
     template
         .replace("{page}", &page_1based.to_string())
         .replace("{total}", &total.to_string())
-        .replace("{date}", "2026-12-30")
+        .replace("{date}", date)
 }
 
 /// Add headers and/or footers to pages. Supports `{page}`, `{total}`, `{date}` tokens.
@@ -454,36 +641,41 @@ pub fn add_header_footer(doc: &Document, opts: &HeaderFooterOptions) -> Result<V
     let fs = opts.font_size.clamp(5.0, 48.0);
     let m = opts.margin_pts.max(8.0);
     let (r, g, b) = opts.color;
+    let op_date = opts.date.clone().unwrap_or_else(today_iso_date);
 
-    apply_content_overlay(
+    apply_content_overlay_with_names(
         doc,
         &targets,
-        |idx, node, tot| {
-            let [x0, y0, x1, y1] = node.crop_box();
-            let w = x1 - x0;
-            let mut s = format!("q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/AFHf {fs:.2} Tf\n");
-            let draw = |s: &mut String, text: &str, y: f64, align: u8| {
-                let t = expand_tokens(text, idx + 1, tot);
+        |idx, node, tot, font_names, _gs_names| {
+            let font_name = font_names.get("AFHf").map(String::as_str).unwrap_or("AFHf");
+            let (dw, dh) = node.size();
+            let u = node.user_unit();
+            let fs_user = fs / u;
+            let (a, b_m, c, d_m) = display_text_axes(node);
+            let mut s = format!("q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n");
+            let draw = |s: &mut String, text: &str, dy: f64, align: u8| {
+                let t = expand_tokens(text, idx + 1, tot, &op_date);
                 if t.is_empty() {
                     return;
                 }
                 let est = t.chars().count() as f64 * fs * 0.50;
-                let x = match align {
-                    0 => x0 + m,
-                    1 => x0 + (w - est) * 0.5,
-                    _ => (x1 - m - est).max(x0 + m),
+                let dx = match align {
+                    0 => m,
+                    1 => ((dw - est) * 0.5).max(m),
+                    _ => (dw - m - est).max(m),
                 };
+                let (tx, ty) = display_to_user(node, dx, dy);
                 s.push_str(&format!(
-                    "1 0 0 1 {x:.2} {y:.2} Tm ({}) Tj\n",
+                    "{a:.0} {b_m:.0} {c:.0} {d_m:.0} {tx:.2} {ty:.2} Tm ({}) Tj\n",
                     pdf_escape_ascii(&t)
                 ));
             };
-            draw(&mut s, &opts.header_left, y1 - m - fs, 0);
-            draw(&mut s, &opts.header_center, y1 - m - fs, 1);
-            draw(&mut s, &opts.header_right, y1 - m - fs, 2);
-            draw(&mut s, &opts.footer_left, y0 + m, 0);
-            draw(&mut s, &opts.footer_center, y0 + m, 1);
-            draw(&mut s, &opts.footer_right, y0 + m, 2);
+            draw(&mut s, &opts.header_left, m + fs, 0);
+            draw(&mut s, &opts.header_center, m + fs, 1);
+            draw(&mut s, &opts.header_right, m + fs, 2);
+            draw(&mut s, &opts.footer_left, dh - m, 0);
+            draw(&mut s, &opts.footer_center, dh - m, 1);
+            draw(&mut s, &opts.footer_right, dh - m, 2);
             s.push_str("ET\nQ\n");
             s.into_bytes()
         },
@@ -523,6 +715,12 @@ impl Default for BatesOptions {
 /// Apply sequential Bates numbering across the document.
 pub fn add_bates_numbering(doc: &Document, opts: &BatesOptions) -> Result<Vec<u8>> {
     let total = collect_pages(doc)?.len();
+    if total > 0 && opts.start_number.checked_add((total - 1) as u64).is_none() {
+        return Err(Error::Unsupported(format!(
+            "Bates sequence overflows u64: start_number={} with {total} pages",
+            opts.start_number
+        )));
+    }
     let targets: Vec<usize> = (0..total).collect();
     let mut fonts = BTreeMap::new();
     fonts.insert("AFBt".into(), helvetica_bold_dict());
@@ -530,23 +728,31 @@ pub fn add_bates_numbering(doc: &Document, opts: &BatesOptions) -> Result<Vec<u8
     let digits = opts.digits.clamp(1, 12);
     let (r, g, b) = opts.color;
 
-    apply_content_overlay(
+    apply_content_overlay_with_names(
         doc,
         &targets,
-        |idx, node, _tot| {
-            let num = opts.start_number + idx as u64;
+        |idx, node, _tot, font_names, _gs_names| {
+            let font_name = font_names.get("AFBt").map(String::as_str).unwrap_or("AFBt");
+            let num = opts
+                .start_number
+                .checked_add(idx as u64)
+                .expect("Bates sequence validated");
             let label = format!("{}{:0width$}{}", opts.prefix, num, opts.suffix, width = digits);
-            let [x0, y0, x1, y1] = node.crop_box();
+            let (dw, dh) = node.size();
+            let u = node.user_unit();
+            let fs_user = fs / u;
             let est = label.chars().count() as f64 * fs * 0.56;
             let m = 20.0;
-            let (x, y) = match opts.position {
-                1 => (x0 + m, y0 + m),
-                2 => ((x1 - m - est).max(x0 + m), y1 - m - fs),
-                3 => (x0 + m, y1 - m - fs),
-                _ => ((x1 - m - est).max(x0 + m), y0 + m),
+            let (dx, dy) = match opts.position {
+                1 => (m, dh - m),
+                2 => ((dw - m - est).max(m), m + fs),
+                3 => (m, m + fs),
+                _ => ((dw - m - est).max(m), dh - m),
             };
+            let (tx, ty) = display_to_user(node, dx, dy);
+            let (a, b_m, c, d_m) = display_text_axes(node);
             format!(
-                "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/AFBt {fs:.2} Tf\n1 0 0 1 {x:.2} {y:.2} Tm\n({}) Tj\nET\nQ\n",
+                "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n{a:.0} {b_m:.0} {c:.0} {d_m:.0} {tx:.2} {ty:.2} Tm\n({}) Tj\nET\nQ\n",
                 pdf_escape_ascii(&label)
             )
             .into_bytes()
@@ -580,22 +786,38 @@ impl Default for PrinterMarksOptions {
     }
 }
 
-/// Expand MediaBox around the original TrimBox and draw prepress marks.
+/// Expand MediaBox around the original TrimBox (or CropBox if absent) and draw prepress marks.
 pub fn add_printer_marks(doc: &Document, opts: &PrinterMarksOptions) -> Result<Vec<u8>> {
     let nodes = collect_pages(doc)?;
     let total = nodes.len();
     let m = opts.margin_pts.clamp(18.0, 96.0);
-    let mut writer = IncrementalWriter::new(doc.raw_bytes(), doc.trailer(), next_obj_num(doc));
+    let mut writer = incremental_writer_for(doc);
     let font_ref = writer.allocate(helvetica_font_dict());
+    let mut touched = 0usize;
 
     for (idx, node) in nodes.iter().enumerate() {
         let Some(page_ref) = node.r else { continue };
-        let [tx0, ty0, tx1, ty1] = node.crop_box();
+        let [tx0, ty0, tx1, ty1] = node.trim_box();
         let mx0 = tx0 - m;
         let my0 = ty0 - m;
         let mx1 = tx1 + m;
         let my1 = ty1 + m;
         let bleed = 9.0;
+
+        let mut resources = node
+            .effective("Resources")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let mut fonts = resources
+            .get("Font")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let pm_font = unique_resource_name(&fonts, "AFPm");
+        fonts.insert(pm_font.clone(), Object::Ref(font_ref));
+        resources.insert("Font".into(), Object::Dict(fonts));
+        let res_ref = writer.allocate(Object::Dict(resources));
 
         let mut s = String::from("q\n0 0 0 RG\n0.5 w\n");
         let len = (m - 12.0).max(8.0);
@@ -670,7 +892,7 @@ pub fn add_printer_marks(doc: &Document, opts: &PrinterMarksOptions) -> Result<V
         if opts.page_info {
             let label = format!("AcroForge Press Proof  |  Page {} of {}", idx + 1, total);
             s.push_str(&format!(
-                "0 0 0 rg BT /AFPm 6.5 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
+                "0 0 0 rg BT /{pm_font} 6.5 Tf 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
                 tx0 + 18.0,
                 my0 + 10.0,
                 pdf_escape_ascii(&label)
@@ -684,27 +906,9 @@ pub fn add_printer_marks(doc: &Document, opts: &PrinterMarksOptions) -> Result<V
             writer.allocate(Object::Stream(Stream::new(Dict::new(), b"\nQ\n".to_vec())));
 
         let mut parts = vec![Object::Ref(save_ref)];
-        match node.dict.get("Contents") {
-            Some(Object::Array(arr)) => parts.extend(arr.iter().cloned()),
-            Some(Object::Ref(r)) => parts.push(Object::Ref(*r)),
-            _ => {}
-        }
+        push_existing_contents(doc, node, &mut parts);
         parts.push(Object::Ref(restore_ref));
         parts.push(Object::Ref(marks_ref));
-
-        let mut resources = node
-            .effective("Resources")
-            .map(|o| doc.resolve(o))
-            .and_then(|o| o.as_dict().cloned())
-            .unwrap_or_default();
-        let mut fonts = resources
-            .get("Font")
-            .map(|o| doc.resolve(o))
-            .and_then(|o| o.as_dict().cloned())
-            .unwrap_or_default();
-        fonts.insert("AFPm".into(), Object::Ref(font_ref));
-        resources.insert("Font".into(), Object::Dict(fonts));
-        let res_ref = writer.allocate(Object::Dict(resources));
 
         let rect_arr = |r: [f64; 4]| Object::Array(r.iter().map(|v| Object::Real(*v)).collect());
         let mut page_dict = node.dict.clone();
@@ -718,8 +922,12 @@ pub fn add_printer_marks(doc: &Document, opts: &PrinterMarksOptions) -> Result<V
         page_dict.insert("Contents".into(), Object::Array(parts));
         page_dict.insert("Resources".into(), Object::Ref(res_ref));
         writer.put(page_ref.num, Object::Dict(page_dict));
+        touched += 1;
     }
 
+    if touched == 0 {
+        return Err(Error::Unsupported("no pages were updated".into()));
+    }
     writer.finish()
 }
 
@@ -740,13 +948,14 @@ pub fn add_background(
     gs.insert("AFBgGS".into(), alpha_gstate(opacity));
     let (r, g, b) = rgb;
 
-    apply_content_overlay(
+    apply_content_overlay_with_names(
         doc,
         &targets,
-        |_idx, node, _tot| {
+        |_idx, node, _tot, _font_names, gs_names| {
+            let gs_name = gs_names.get("AFBgGS").map(String::as_str).unwrap_or("AFBgGS");
             let [x0, y0, x1, y1] = node.media_box();
             format!(
-                "q\n/AFBgGS gs\n{r:.3} {g:.3} {b:.3} rg\n{x0:.2} {y0:.2} {:.2} {:.2} re f\nQ\n",
+                "q\n/{gs_name} gs\n{r:.3} {g:.3} {b:.3} rg\n{x0:.2} {y0:.2} {:.2} {:.2} re f\nQ\n",
                 x1 - x0,
                 y1 - y0
             )
@@ -777,14 +986,18 @@ pub fn overlay_text(
     let (r, g, b) = rgb;
     let lines: Vec<String> = text.lines().map(pdf_escape_ascii).collect();
 
-    apply_content_overlay(
+    apply_content_overlay_with_names(
         doc,
         &[page],
-        |_idx, node, _tot| {
+        |_idx, node, _tot, font_names, _gs_names| {
+            let font_name = font_names.get("AFEdit").map(String::as_str).unwrap_or("AFEdit");
+            let u = node.user_unit();
+            let fs_user = fs / u;
             let (ux, uy) = display_to_user(node, dx, dy + fs);
+            let (a, b_m, c, d_m) = display_text_axes(node);
             let mut s = format!(
-                "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/AFEdit {fs:.2} Tf\n{:.2} TL\n1 0 0 1 {ux:.2} {uy:.2} Tm\n",
-                fs * 1.25
+                "q\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n{:.2} TL\n{a:.0} {b_m:.0} {c:.0} {d_m:.0} {ux:.2} {uy:.2} Tm\n",
+                fs_user * 1.25
             );
             for (i, line) in lines.iter().enumerate() {
                 if i == 0 {
@@ -891,5 +1104,87 @@ mod tests {
         assert_eq!(collect_pages(&txt).unwrap().len(), 2);
         let bytes = page_content_bytes(&txt, &collect_pages(&txt).unwrap()[0]);
         assert!(String::from_utf8_lossy(&bytes).contains("Added text"));
+    }
+
+    #[test]
+    fn watermarks_allocate_distinct_resource_names() {
+        let doc = sample_doc();
+        let once = Document::from_bytes(
+            add_watermark(
+                &doc,
+                &WatermarkOptions {
+                    opacity: 0.25,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let twice = Document::from_bytes(
+            add_watermark(
+                &once,
+                &WatermarkOptions {
+                    opacity: 0.75,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let p0 = &collect_pages(&twice).unwrap()[0];
+        let res = twice.resolve(p0.effective("Resources").unwrap());
+        let gs = twice.resolve(res.get("ExtGState").unwrap());
+        let gs_dict = gs.as_dict().unwrap();
+        assert!(gs_dict.contains_key("AFWmGS"));
+        assert!(gs_dict.contains_key("AFWmGS_1"));
+        let ca0 = twice
+            .resolve(gs_dict.get("AFWmGS").unwrap())
+            .get("ca")
+            .and_then(|o| o.as_f64())
+            .unwrap();
+        let ca1 = twice
+            .resolve(gs_dict.get("AFWmGS_1").unwrap())
+            .get("ca")
+            .and_then(|o| o.as_f64())
+            .unwrap();
+        assert!((ca0 - 0.25).abs() < 0.01);
+        assert!((ca1 - 0.75).abs() < 0.01);
+    }
+
+    #[test]
+    fn bates_overflow_and_printer_marks_trim_box_and_rotated_text() {
+        let doc = sample_doc();
+        let overflow = BatesOptions {
+            start_number: u64::MAX,
+            ..Default::default()
+        };
+        assert!(add_bates_numbering(&doc, &overflow).is_err());
+
+        let with_trim = Document::from_bytes(
+            set_page_box(&doc, &[0], PageBox::TrimBox, [50.0, 60.0, 500.0, 760.0]).unwrap(),
+        )
+        .unwrap();
+        let marked =
+            Document::from_bytes(add_printer_marks(&with_trim, &PrinterMarksOptions::default()).unwrap())
+                .unwrap();
+        let p0 = &collect_pages(&marked).unwrap()[0];
+        assert_eq!(p0.trim_box(), [50.0, 60.0, 500.0, 760.0]);
+
+        let rot = Document::from_bytes(crate::rotate_pages(&doc, &[0], 90).unwrap()).unwrap();
+        let hf = Document::from_bytes(
+            add_header_footer(
+                &rot,
+                &HeaderFooterOptions {
+                    header_center: "H {date}".into(),
+                    date: Some("2026-05-01".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let content = String::from_utf8_lossy(&page_content_bytes(&hf, &collect_pages(&hf).unwrap()[0])).into_owned();
+        assert!(content.contains("H 2026-05-01"));
+        assert!(content.contains("0 1 -1 0 "));
     }
 }
