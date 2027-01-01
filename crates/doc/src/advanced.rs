@@ -110,7 +110,7 @@ pub fn apply_redactions(doc: &Document, scrub_metadata: bool) -> Result<(Vec<u8>
     apply_redactions_inner(doc, scrub_metadata, None)
 }
 
-fn apply_redactions_inner(
+pub(crate) fn apply_redactions_inner(
     doc: &Document,
     scrub_metadata: bool,
     exact_needle: Option<(&str, bool)>,
@@ -624,6 +624,9 @@ pub fn search_and_redact(
 // ---------------------------------------------------------------------------
 
 /// Stamp a bold framed label (e.g. `APPROVED`, `DRAFT`, `CONFIDENTIAL`, `FINAL`).
+///
+/// Automatically counter-rotates the stamp appearance on rotated pages so text
+/// remains upright.
 pub fn add_stamp(
     doc: &Document,
     page_index: usize,
@@ -632,111 +635,13 @@ pub fn add_stamp(
     color: (f32, f32, f32),
     author: &str,
 ) -> Result<Vec<u8>> {
-    let nodes = collect_pages(doc)?;
-    let node = nodes
-        .get(page_index)
-        .ok_or_else(|| Error::Unsupported(format!("page {page_index} does not exist")))?;
-    let page_ref = node
-        .r
-        .ok_or_else(|| Error::Unsupported("page is not indirect".into()))?;
-    let (ux0, uy0) = display_to_user(node, rect_display[0], rect_display[3]);
-    let (ux1, uy1) = display_to_user(node, rect_display[2], rect_display[1]);
-    let rect = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
-    let w = (rect[2] - rect[0]).abs().max(80.0);
-    let h = (rect[3] - rect[1]).abs().max(26.0);
-    let (r, g, b) = color;
-    let upper = label.trim().to_uppercase();
-    let fs = (h * 0.45).clamp(9.0, 24.0);
-    let est_w = upper.chars().count() as f64 * fs * 0.60;
-    let tx = ((w - est_w) * 0.5).max(4.0);
-    let ty = (h - fs * 0.72) * 0.5;
-
-    let mut writer = crate::metadata::incremental_writer(doc);
-    let font_ref = writer.allocate(Object::dict([
-        ("Type", Object::name("Font")),
-        ("Subtype", Object::name("Type1")),
-        ("BaseFont", Object::name("Helvetica-Bold")),
-        ("Encoding", Object::name("WinAnsiEncoding")),
-    ]));
-    let mut fonts = Dict::new();
-    fonts.insert("AFSt".into(), Object::Ref(font_ref));
-    let mut res = Dict::new();
-    res.insert("Font".into(), Object::Dict(fonts));
-
-    let ap_stream = format!(
-        "q\n{r:.3} {g:.3} {b:.3} RG\n2 w\n1 1 {:.2} {:.2} re S\n\
-         {r:.3} {g:.3} {b:.3} rg\nBT /AFSt {fs:.2} Tf 1 0 0 1 {tx:.2} {ty:.2} Tm ({}) Tj ET\nQ\n",
-        w - 2.0,
-        h - 2.0,
-        pdf_escape_ascii(&upper)
-    );
-    let mut ap_dict = Dict::new();
-    ap_dict.insert("Type".into(), Object::name("XObject"));
-    ap_dict.insert("Subtype".into(), Object::name("Form"));
-    ap_dict.insert(
-        "BBox".into(),
-        Object::Array(vec![Object::Int(0), Object::Int(0), Object::Real(w), Object::Real(h)]),
-    );
-    ap_dict.insert("Resources".into(), Object::Dict(res));
-    let ap_ref = writer.allocate(Object::Stream(Stream::new(ap_dict, ap_stream.into_bytes())));
-
-    let mut annot = Dict::new();
-    annot.insert("Type".into(), Object::name("Annot"));
-    annot.insert("Subtype".into(), Object::name("Stamp"));
-    annot.insert("Name".into(), Object::Name(acroforge_cos::Name(upper.replace(' ', ""))));
-    annot.insert(
-        "Rect".into(),
-        Object::Array(vec![
-            Object::Real(rect[0]),
-            Object::Real(rect[1]),
-            Object::Real(rect[0] + w),
-            Object::Real(rect[1] + h),
-        ]),
-    );
-    annot.insert(
-        "C".into(),
-        Object::Array(vec![Object::Real(r as f64), Object::Real(g as f64), Object::Real(b as f64)]),
-    );
-    annot.insert("Contents".into(), Object::Str(encode_text_string(&upper)));
-    annot.insert("T".into(), Object::Str(encode_text_string(author)));
-    annot.insert("F".into(), Object::Int(4));
-    let mut ap = Dict::new();
-    ap.insert("N".into(), Object::Ref(ap_ref));
-    annot.insert("AP".into(), Object::Dict(ap));
-    let annot_ref = writer.allocate(Object::Dict(annot));
-
-    let mut page_dict = node.dict.clone();
-    let mut annots = page_dict
-        .get("Annots")
-        .map(|o| doc.resolve(o))
-        .and_then(|o| o.as_array().map(|a| a.to_vec()))
-        .unwrap_or_default();
-    annots.push(Object::Ref(annot_ref));
-    page_dict.insert("Annots".into(), Object::Array(annots));
-    writer.put(page_ref.num, Object::Dict(page_dict));
-    writer.finish()
+    crate::annotate::add_stamp_upright(doc, page_index, rect_display, label, color, author)
 }
 
-/// Export all annotations as Adobe-compatible XFDF XML.
+/// Export all annotations as Adobe-compatible rich XFDF 3.0 XML (with color, opacity,
+/// border width/dash, rotation, date, rich text, and base64 Form XObject appearances).
 pub fn export_comments_xfdf(doc: &Document) -> Result<String> {
-    let annots = crate::annotate::list_annots(doc)?;
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n\
-         <annots>\n",
-    );
-    for a in annots {
-        let tag = a.subtype.to_ascii_lowercase();
-        out.push_str(&format!(
-            "  <{tag} page=\"{}\" rect=\"{:.2},{:.2},{:.2},{:.2}\" title=\"{}\"><contents>{}</contents></{tag}>\n",
-            a.page,
-            a.rect[0], a.rect[1], a.rect[2], a.rect[3],
-            xml_escape(&a.author),
-            xml_escape(&a.contents)
-        ));
-    }
-    out.push_str("</annots>\n</xfdf>\n");
-    Ok(out)
+    crate::pro_features::export_comments_xfdf_rich(doc)
 }
 
 // ---------------------------------------------------------------------------

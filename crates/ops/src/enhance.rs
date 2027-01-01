@@ -5,15 +5,15 @@
 //! overlays. All content edits merge resources cleanly and preserve existing
 //! page content inside `q ... Q` graphics-state guards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use acroforge_cos::{
-    decode_stream, encode_text_string, Dict, Document, Error, IncrementalWriter, Object, Ref,
-    Result, Stream,
+    decode_stream, encode_text_string, import_object, Dict, Document, Error, IncrementalWriter,
+    Object, PdfBuilder, Ref, Result, Stream,
 };
 
 use crate::assemble::{assemble, Plan, PlacedPage};
-use crate::pages::{collect_pages, PageNode, Rect};
+use crate::pages::{clip_crop_to_media, collect_pages, PageNode, Rect};
 
 /// Standard PDF page boundary boxes (ISO 32000-1, 14.11.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,7 +479,193 @@ pub fn apply_content_overlay_with_names(
     writer.finish()
 }
 
-fn helvetica_font_dict() -> Object {
+/// Return `node`'s effective `CropBox` clipped strictly inside its `MediaBox` (Tool #4a).
+pub fn clip_rect_to_media(node: &PageNode) -> Rect {
+    clip_crop_to_media(node.media_box(), Some(node.crop_box()))
+}
+
+/// Convert a source PDF page into a lossless, upright, clipped Form XObject.
+///
+/// The imported page's `CropBox` is clipped strictly to its `MediaBox` in both
+/// `/BBox` and an explicit content clip path; `/Matrix` normalises `/Rotate`
+/// and `/UserUnit` so the resulting Form XObject occupies `[0, 0, dw, dh]` in
+/// canonical upright display points. Returns `(xobject_ref, dw, dh)`.
+pub fn build_page_form_xobject(
+    b: &mut PdfBuilder,
+    src: &Document,
+    node: &PageNode,
+    map: &mut HashMap<Ref, Ref>,
+) -> Result<(Ref, f64, f64)> {
+    let crop = clip_rect_to_media(node);
+    let [x0, y0, x1, y1] = crop;
+    let w = (x1 - x0).abs();
+    let h = (y1 - y0).abs();
+    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+        return Err(Error::Unsupported(
+            "source page has a degenerate or non-finite clipped box".into(),
+        ));
+    }
+    let u = node.user_unit();
+    let (dw, dh, matrix) = match node.rotate() {
+        90 => (h * u, w * u, [0.0, -u, u, 0.0, -y0 * u, x1 * u]),
+        180 => (w * u, h * u, [-u, 0.0, 0.0, -u, x1 * u, y1 * u]),
+        270 => (h * u, w * u, [0.0, u, -u, 0.0, y1 * u, -x0 * u]),
+        _ => (w * u, h * u, [u, 0.0, 0.0, u, -x0 * u, -y0 * u]),
+    };
+
+    let raw_content = page_content_bytes(src, node);
+    let clip_prefix = format!("q\n{x0:.4} {y0:.4} {w:.4} {h:.4} re W n\n");
+    let mut body = Vec::with_capacity(clip_prefix.len() + raw_content.len() + 3);
+    body.extend_from_slice(clip_prefix.as_bytes());
+    body.extend_from_slice(&raw_content);
+    body.extend_from_slice(b"\nQ\n");
+
+    let resources = match node.effective("Resources") {
+        Some(res_obj) => import_object(b, src, res_obj, map)?,
+        None => Object::Dict(Dict::new()),
+    };
+
+    let mut dict = Dict::new();
+    dict.insert("Type".into(), Object::name("XObject"));
+    dict.insert("Subtype".into(), Object::name("Form"));
+    dict.insert("FormType".into(), Object::Int(1));
+    dict.insert(
+        "BBox".into(),
+        Object::Array(crop.iter().map(|v| Object::Real(*v)).collect()),
+    );
+    dict.insert(
+        "Matrix".into(),
+        Object::Array(matrix.iter().map(|v| Object::Real(*v)).collect()),
+    );
+    dict.insert("Resources".into(), resources);
+    let xobj_ref = b.add_stream(dict, body);
+    Ok((xobj_ref, dw, dh))
+}
+
+/// Stamp a page from `stamp_doc` onto target pages of `doc` as a lossless
+/// Form XObject, clipping the stamp page's `CropBox` to its `MediaBox` (Tool #4a)
+/// and keeping the stamp upright on rotated target pages.
+///
+/// An empty `target_pages` slice applies the stamp to every page in `doc`.
+pub fn stamp_pdf_page(
+    doc: &Document,
+    stamp_doc: &Document,
+    stamp_page_index: usize,
+    target_pages: &[usize],
+    opacity: f32,
+    behind: bool,
+) -> Result<Vec<u8>> {
+    let nodes = collect_pages(doc)?;
+    let stamp_nodes = collect_pages(stamp_doc)?;
+    let Some(stamp_node) = stamp_nodes.get(stamp_page_index) else {
+        return Err(Error::Unsupported(format!(
+            "stamp page {stamp_page_index} is out of range (stamp document has {} pages)",
+            stamp_nodes.len()
+        )));
+    };
+    let targets: Vec<usize> = if target_pages.is_empty() {
+        (0..nodes.len()).collect()
+    } else {
+        target_pages.to_vec()
+    };
+
+    let start_num = next_obj_num(doc);
+    let mut tmp = PdfBuilder::new();
+    if start_num > 1 {
+        tmp.insert(Ref::new(start_num - 1, 0), Object::Null);
+        tmp.objects.remove(&(start_num - 1));
+    }
+    let mut stamp_map = HashMap::new();
+    let (stamp_ref, sw, sh) =
+        build_page_form_xobject(&mut tmp, stamp_doc, stamp_node, &mut stamp_map)?;
+    let gs_ref = tmp.add(alpha_gstate(opacity));
+
+    let mut writer = incremental_writer_for(doc);
+    for (num, obj) in tmp.objects {
+        writer.put(num, obj);
+    }
+
+    let mut touched = 0usize;
+    for &idx in &targets {
+        let Some(node) = nodes.get(idx) else { continue };
+        let Some(page_ref) = node.r else { continue };
+
+        let mut resources = node
+            .effective("Resources")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let mut xobjects = resources
+            .get("XObject")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+        let mut gstates = resources
+            .get("ExtGState")
+            .map(|o| doc.resolve(o))
+            .and_then(|o| o.as_dict().cloned())
+            .unwrap_or_default();
+
+        let xo_name = unique_resource_name(&xobjects, "AFStamp");
+        let gs_name = unique_resource_name(&gstates, "AFStampGS");
+        xobjects.insert(xo_name.clone(), Object::Ref(stamp_ref));
+        gstates.insert(gs_name.clone(), Object::Ref(gs_ref));
+        resources.insert("XObject".into(), Object::Dict(xobjects));
+        resources.insert("ExtGState".into(), Object::Dict(gstates));
+        let res_ref = writer.allocate(Object::Dict(resources));
+
+        let [cx0, cy0, cx1, cy1] = clip_rect_to_media(node);
+        let (dw, dh) = node.size();
+        let u = node.user_unit();
+        let scale_pts = (dw / sw).min(dh / sh);
+        let placed_w = sw * scale_pts;
+        let placed_h = sh * scale_pts;
+        let ox_d = (dw - placed_w) * 0.5;
+        let oy_d = (dh - placed_h) * 0.5;
+        let (tx, ty) = display_to_user(node, ox_d, dh - oy_d);
+        let (ax, ay, bx, by) = display_text_axes(node);
+        let s_user = scale_pts / u;
+        let overlay = format!(
+            "q\n{cx0:.3} {cy0:.3} {:.3} {:.3} re W n\n/{gs_name} gs\n{:.6} {:.6} {:.6} {:.6} {tx:.3} {ty:.3} cm\n/{xo_name} Do\nQ\n",
+            cx1 - cx0,
+            cy1 - cy0,
+            ax * s_user,
+            ay * s_user,
+            bx * s_user,
+            by * s_user,
+        )
+        .into_bytes();
+
+        let overlay_ref = writer.allocate(Object::Stream(Stream::new(Dict::new(), overlay)));
+        let save_ref = writer.allocate(Object::Stream(Stream::new(Dict::new(), b"q\n".to_vec())));
+        let restore_ref =
+            writer.allocate(Object::Stream(Stream::new(Dict::new(), b"\nQ\n".to_vec())));
+
+        let mut parts = Vec::new();
+        if behind {
+            parts.push(Object::Ref(overlay_ref));
+        }
+        parts.push(Object::Ref(save_ref));
+        push_existing_contents(doc, node, &mut parts);
+        parts.push(Object::Ref(restore_ref));
+        if !behind {
+            parts.push(Object::Ref(overlay_ref));
+        }
+
+        let mut page_dict = node.dict.clone();
+        page_dict.insert("Contents".into(), Object::Array(parts));
+        page_dict.insert("Resources".into(), Object::Ref(res_ref));
+        writer.put(page_ref.num, Object::Dict(page_dict));
+        touched += 1;
+    }
+
+    if touched == 0 {
+        return Err(Error::Unsupported("no pages were stamped".into()));
+    }
+    writer.finish()
+}
+
+pub(crate) fn helvetica_font_dict() -> Object {
     Object::dict([
         ("Type", Object::name("Font")),
         ("Subtype", Object::name("Type1")),
@@ -562,7 +748,7 @@ pub fn add_watermark(doc: &Document, opts: &WatermarkOptions) -> Result<Vec<u8>>
         |_idx, node, _tot, font_names, gs_names| {
             let font_name = font_names.get("AFWm").map(String::as_str).unwrap_or("AFWm");
             let gs_name = gs_names.get("AFWmGS").map(String::as_str).unwrap_or("AFWmGS");
-            let [x0, y0, x1, y1] = node.crop_box();
+            let [x0, y0, x1, y1] = clip_rect_to_media(node);
             let u = node.user_unit();
             let fs_user = fs / u;
             let rad = (opts.angle_deg + node.rotate() as f64).to_radians();
@@ -575,7 +761,9 @@ pub fn add_watermark(doc: &Document, opts: &WatermarkOptions) -> Result<Vec<u8>>
             let tx = cx - (approx_w * 0.5) * cos + (fs_user * 0.35) * sin;
             let ty = cy - (approx_w * 0.5) * sin - (fs_user * 0.35) * cos;
             format!(
-                "q\n/{gs_name} gs\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n{cos:.5} {sin:.5} {nsin:.5} {cos:.5} {tx:.2} {ty:.2} Tm\n({escaped}) Tj\nET\nQ\n",
+                "q\n{x0:.2} {y0:.2} {:.2} {:.2} re W n\n/{gs_name} gs\n{r:.3} {g:.3} {b:.3} rg\nBT\n/{font_name} {fs_user:.2} Tf\n{cos:.5} {sin:.5} {nsin:.5} {cos:.5} {tx:.2} {ty:.2} Tm\n({escaped}) Tj\nET\nQ\n",
+                x1 - x0,
+                y1 - y0,
                 nsin = -sin,
             )
             .into_bytes()
@@ -1186,5 +1374,91 @@ mod tests {
         let content = String::from_utf8_lossy(&page_content_bytes(&hf, &collect_pages(&hf).unwrap()[0])).into_owned();
         assert!(content.contains("H 2026-05-01"));
         assert!(content.contains("0 1 -1 0 "));
+    }
+
+    #[test]
+    fn crop_box_is_clipped_to_media_box_in_watermark_and_pdf_stamp() {
+        let mut sb = PdfBuilder::new();
+        let spages_ref = Ref::new(sb.next_number(), 0);
+        sb.insert(spages_ref, Object::Null);
+        let sc = sb.add_stream(Dict::new(), b"BT /F1 12 Tf 10 10 Td (STAMP) Tj ET".to_vec());
+        let sf = sb.add(helvetica_font_dict());
+        let sp = sb.add(Object::dict([
+            ("Type", Object::name("Page")),
+            ("Parent", Object::Ref(spages_ref)),
+            (
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(200),
+                    Object::Int(300),
+                ]),
+            ),
+            // CropBox intentionally overhangs MediaBox on all 4 sides.
+            (
+                "CropBox",
+                Object::Array(vec![
+                    Object::Int(-50),
+                    Object::Int(-50),
+                    Object::Int(350),
+                    Object::Int(450),
+                ]),
+            ),
+            ("Resources", Object::dict([("Font", Object::dict([("F1", Object::Ref(sf))]))])),
+            ("Contents", Object::Ref(sc)),
+        ]));
+        sb.set(
+            spages_ref,
+            Object::dict([
+                ("Type", Object::name("Pages")),
+                ("Kids", Object::Array(vec![Object::Ref(sp)])),
+                ("Count", Object::Int(1)),
+            ]),
+        );
+        let sroot = sb.add(Object::dict([
+            ("Type", Object::name("Catalog")),
+            ("Pages", Object::Ref(spages_ref)),
+        ]));
+        sb.root = Some(sroot);
+        let stamp_doc = Document::from_bytes(sb.finish().unwrap()).unwrap();
+        let stamp_node = &collect_pages(&stamp_doc).unwrap()[0];
+        assert_eq!(clip_rect_to_media(stamp_node), [0.0, 0.0, 200.0, 300.0]);
+        assert_eq!(
+            clip_crop_to_media([0.0, 0.0, 200.0, 300.0], Some([500.0, 500.0, 600.0, 600.0])),
+            [0.0, 0.0, 200.0, 300.0]
+        );
+
+        let mut dst_b = PdfBuilder::new();
+        let mut map = HashMap::new();
+        let (xobj, dw, dh) =
+            build_page_form_xobject(&mut dst_b, &stamp_doc, stamp_node, &mut map).unwrap();
+        assert_eq!((dw, dh), (200.0, 300.0));
+        if let Some(Object::Stream(st)) = dst_b.get(xobj) {
+            let bbox = st.dict.get("BBox").and_then(|o| o.as_array()).unwrap();
+            assert_eq!(bbox[0].as_f64(), Some(0.0));
+            assert_eq!(bbox[1].as_f64(), Some(0.0));
+            assert_eq!(bbox[2].as_f64(), Some(200.0));
+            assert_eq!(bbox[3].as_f64(), Some(300.0));
+        } else {
+            panic!("expected Form XObject stream");
+        }
+
+        // Stamp onto a 90-degree rotated target page and verify upright rotation + clip.
+        let target = sample_doc();
+        let target_rot =
+            Document::from_bytes(crate::rotate_pages(&target, &[0], 90).unwrap()).unwrap();
+        let stamped = Document::from_bytes(
+            stamp_pdf_page(&target_rot, &stamp_doc, 0, &[0], 0.5, false).unwrap(),
+        )
+        .unwrap();
+        let p0 = &collect_pages(&stamped).unwrap()[0];
+        let body = String::from_utf8_lossy(&page_content_bytes(&stamped, p0)).into_owned();
+        assert!(
+            body.contains("0.00 0.00 595.00 842.00 re W n")
+                || body.contains("0.000 0.000 595.000 842.000 re W n")
+        );
+        assert!(body.contains("/AFStamp Do"));
+        assert!(body.contains("/AFStampGS gs"));
     }
 }

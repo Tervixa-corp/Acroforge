@@ -46,13 +46,13 @@ impl PageNode {
             .unwrap_or([0.0, 0.0, 612.0, 792.0])
     }
 
-    /// The effective crop box in raw user-space units, defaulting to the media box.
+    /// The effective crop box in raw user-space units, clipped to the media box.
     pub fn crop_box(&self) -> Rect {
         let media = self.media_box();
-        self.resolved_crop_box
-            .or_else(|| self.effective("CropBox").and_then(rect_of))
-            .map(|r| intersect(r, media))
-            .unwrap_or(media)
+        let raw_crop = self
+            .resolved_crop_box
+            .or_else(|| self.effective("CropBox").and_then(rect_of));
+        clip_crop_to_media(media, raw_crop)
     }
 
     /// The page's explicit trim box in raw user-space units, falling back to the crop box.
@@ -184,13 +184,20 @@ fn resolve_rotate(doc: &Document, obj: &Object) -> Option<i32> {
     doc.resolve(obj).as_i64().map(normalize_i64)
 }
 
-fn intersect(a: Rect, b: Rect) -> Rect {
-    let x0 = a[0].max(b[0]);
-    let y0 = a[1].max(b[1]);
-    let x1 = a[2].min(b[2]);
-    let y1 = a[3].min(b[3]);
+/// Clip an optional `CropBox` strictly inside `media` (`MediaBox`).
+///
+/// If `crop` is `None` or completely disjoint from `media`, returns `media`
+/// (ISO 32000-1 §14.11.2.1).
+pub fn clip_crop_to_media(media: Rect, crop: Option<Rect>) -> Rect {
+    let Some(c) = crop else {
+        return media;
+    };
+    let x0 = c[0].max(media[0]);
+    let y0 = c[1].max(media[1]);
+    let x1 = c[2].min(media[2]);
+    let y1 = c[3].min(media[3]);
     if x1 <= x0 || y1 <= y0 {
-        a
+        media
     } else {
         [x0, y0, x1, y1]
     }

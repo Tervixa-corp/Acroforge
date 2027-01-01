@@ -3,23 +3,28 @@
 
 use std::path::PathBuf;
 
-use acroforge_cos::Document;
+use acroforge_cos::{repair_pdf_with_options, Document, RepairOptions};
 use acroforge_doc::{
     accessibility_check, add_attachment, add_stamp, auto_tag_document, blank_pdf, bookmarks,
-    compare_documents, compare_report_html, convert_to_grayscale, create_combo_box,
-    create_from_images, create_from_text, create_signature_field, delete_attachment, document_csv,
-    document_docx, document_markdown, document_rtf, document_xml, export, export_comments_xfdf,
-    export_form_csv, export_form_xfdf, export_page_svg, export_tiff, forms, hairline_fix,
-    import_comments_xfdf, inspect_raw, list_attachments, list_fonts, list_images, list_layers,
-    metadata, ocr_image_to_pdf, optimize_pdf, preflight_check, prepare_print_pdf, protect,
-    remove_protection, replace_text_in_pdf, search, search_and_redact, set_page_labels,
-    sign_document_ed25519, verify_signatures, AnnotStyle, ExportFormat, LabelStyle, Mark, PageSize,
+    clean_scanned_pdf, compare_documents, compare_report_html, convert_to_grayscale,
+    convert_to_pdfa2b, create_combo_box, create_from_images, create_from_text,
+    create_signature_field, delete_attachment, document_csv, document_docx, document_markdown,
+    document_pptx, document_rtf, document_xlsx, document_xml, export, export_comments_fdf,
+    export_comments_xfdf, export_form_csv, export_form_xfdf, export_page_svg, export_tiff, forms,
+    hairline_fix, identify_and_create_forms, import_comments_fdf, import_comments_xfdf,
+    inspect_raw, list_attachments, list_fonts, list_images, list_layers, metadata,
+    ocr_image_to_pdf, optimize_pdf, preflight_check, prepare_print_pdf, protect, redact_pii,
+    remove_protection, replace_text_in_pdf, run_pipeline_bytes, run_pipeline_directory,
+    sanitize_pdf, search, search_and_redact, set_page_labels, sign_document_ed25519,
+    validate_standard, verify_signatures, AnnotStyle, ExportFormat, FormDetectOptions, LabelStyle,
+    Mark, PageSize, PdfStandard, PiiPreset, PipelineRecipe, SanitizeOptions, ScanCleanOptions,
     Session, SignatureStatus,
 };
 use acroforge_ops::{
-    add_bates_numbering, add_header_footer, add_printer_marks, add_watermark, crop_page,
-    delete_pages, duplicate_page, extract_pages, merge, reorder_pages, reverse_pages, rotate_pages,
-    split_every, BatesOptions, HeaderFooterOptions, PrinterMarksOptions, WatermarkOptions,
+    add_bates_numbering, add_header_footer, add_printer_marks, add_watermark, booklet_pdf,
+    crop_page, delete_pages, duplicate_page, extract_pages, merge, n_up_pdf, poster_split_pdf,
+    reorder_pages, reverse_pages, rotate_pages, split_every, BatesOptions, BookletOptions,
+    HeaderFooterOptions, NUpOptions, PosterOptions, PrinterMarksOptions, WatermarkOptions,
 };
 use anyhow::{anyhow, Context, Result};
 
@@ -33,7 +38,7 @@ fn print_help() {
          \x20 render <in.pdf> <page1> <scale> <out.png> Render a page to PNG\n\
          \x20 text <in.pdf> [out.txt]                   Extract document text\n\
          \x20 search <in.pdf> <query> [--case]          Search document text\n\
-         \x20 export <in.pdf> <fmt> <out>               Export png|jpg|tiff|svg|txt|html|md|rtf|docx|xml|csv\n\
+         \x20 export <in.pdf> <fmt> <out>               Export png|jpg|tiff|svg|txt|html|md|rtf|docx|xlsx|pptx|xml|csv\n\
          \x20 create-blank <out.pdf> [size] [pages]     Create blank PDF (a4|letter|legal|a3|tabloid)\n\
          \x20 create-images <out.pdf> <img1> [img2...]  Convert images to PDF\n\
          \x20 create-text <in.txt> <out.pdf> [title]    Convert text/Markdown to PDF\n\
@@ -77,7 +82,20 @@ fn print_help() {
          \x20 grayscale <in.pdf> <out.pdf>              Convert colors to DeviceGray\n\
          \x20 hairline-fix <in.pdf> <min_pt> <out.pdf>  Fix hairline strokes\n\
          \x20 compare <a.pdf> <b.pdf> [diff.png]        Compare text & pixel diff heatmap\n\
-         \x20 optimize <in.pdf> <out.pdf>               GC unused objects & Flate-compress streams",
+         \x20 optimize <in.pdf> <out.pdf>               GC unused objects & Flate-compress streams\n\
+         \x20 n-up <in.pdf> <2|4|9|16> <out.pdf>        Impose N pages per sheet [--margin PT] [--gutter PT] [--no-border]\n\
+         \x20 booklet <in.pdf> <out.pdf>                Saddle-stitch booklet imposition [--rtl] [--no-fold]\n\
+         \x20 poster <in.pdf> <cols> <rows> <out.pdf>   Poster/tile split [--overlap PT] [--no-marks]\n\
+         \x20 redact-pii <in.pdf> <presets|all> <out>   Redact PII (card,iban,ssn,email,phone,ipv4) [--custom PAT] [--no-meta]\n\
+         \x20 sanitize <in.pdf> <out.pdf>               Strip JS/actions/links/attachments/metadata/hidden layers\n\
+         \x20 repair <in.pdf> <out.pdf> [--force]       Hardened xref rebuild & recovery (signed-save guarded)\n\
+         \x20 scan-clean <in.pdf> <out.pdf>             Deskew, despeckle, background & shadow cleanup\n\
+         \x20 detect-forms <in.pdf> <out.pdf>           Auto-detect & create AcroForm text/checkbox fields\n\
+         \x20 pipeline <recipe.json> <in> <out>         Run JSON batch macro on file or directory [--dry-run]\n\
+         \x20 pdfa-check <in.pdf> [a2b|x1a|x4]          Validate PDF/A-2b, PDF/X-1a, or PDF/X-4 compliance\n\
+         \x20 pdfa-convert <in.pdf> <out.pdf> [title]   Convert to PDF/A-2b with XMP & sRGB ICC OutputIntent\n\
+         \x20 comments-fdf <in.pdf> <out.fdf>           Export annotations as FDF\n\
+         \x20 comments-fdf-import <in> <in.fdf> <out>   Import FDF annotations into PDF",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -224,6 +242,8 @@ fn main() -> Result<()> {
                 "tiff" | "tif" => { export_tiff(&s, 0, 2.0, out)?; }
                 "svg" => { export_page_svg(&s, 0, 2.0, out)?; }
                 "docx" => { document_docx(&s, &title, out)?; }
+                "xlsx" => { document_xlsx(&s, &title, out)?; }
+                "pptx" => { document_pptx(&s, &title, out)?; }
                 "rtf" => std::fs::write(out, document_rtf(&s, &title)?)?,
                 "html" => std::fs::write(out, export::document_html(&s, &title)?)?,
                 "md" => std::fs::write(out, document_markdown(&s, &title)?)?,
@@ -592,6 +612,282 @@ fn main() -> Result<()> {
                 "Optimized: {} -> {} bytes ({} objects kept, {} streams compressed)",
                 rep.before_bytes, rep.after_bytes, rep.objects_kept, rep.streams_compressed
             );
+        }
+        "n-up" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let per_sheet = arg(&args, 2, "2|4|9|16")?.parse::<usize>().context("invalid N-up count")?;
+            let out = arg(&args, 3, "out.pdf")?;
+            let mut opts = NUpOptions {
+                per_sheet,
+                ..Default::default()
+            };
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--margin" => {
+                        i += 1;
+                        opts.margin_pts = arg(&args, i, "margin_pt")?.parse::<f64>().context("invalid margin")?;
+                    }
+                    "--gutter" => {
+                        i += 1;
+                        opts.gutter_pts = arg(&args, i, "gutter_pt")?.parse::<f64>().context("invalid gutter")?;
+                    }
+                    "--no-border" => opts.draw_border = false,
+                    other => return Err(anyhow!("unknown flag for n-up: {other}")),
+                }
+                i += 1;
+            }
+            write_out(out, &n_up_pdf(&doc, &opts)?)?;
+        }
+        "booklet" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let mut opts = BookletOptions::default();
+            for flag in args.iter().skip(3) {
+                match flag.as_str() {
+                    "--rtl" => opts.right_to_left = true,
+                    "--no-fold" => opts.draw_fold_line = false,
+                    "--no-border" => opts.draw_border = false,
+                    other => return Err(anyhow!("unknown flag for booklet: {other}")),
+                }
+            }
+            write_out(out, &booklet_pdf(&doc, &opts)?)?;
+        }
+        "poster" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let cols = arg(&args, 2, "cols")?.parse::<usize>().context("invalid cols")?;
+            let rows = arg(&args, 3, "rows")?.parse::<usize>().context("invalid rows")?;
+            let out = arg(&args, 4, "out.pdf")?;
+            let mut opts = PosterOptions {
+                cols,
+                rows,
+                ..Default::default()
+            };
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--overlap" => {
+                        i += 1;
+                        opts.overlap_pts = arg(&args, i, "overlap_pt")?.parse::<f64>().context("invalid overlap")?;
+                    }
+                    "--no-marks" => opts.cut_marks = false,
+                    "--no-labels" => opts.tile_labels = false,
+                    other => return Err(anyhow!("unknown flag for poster: {other}")),
+                }
+                i += 1;
+            }
+            write_out(out, &poster_split_pdf(&doc, &opts)?)?;
+        }
+        "redact-pii" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let preset_arg = arg(&args, 2, "presets|all")?;
+            let out = arg(&args, 3, "out.pdf")?;
+            let presets: Vec<PiiPreset> = if preset_arg.eq_ignore_ascii_case("all") {
+                PiiPreset::all().to_vec()
+            } else {
+                let mut list = Vec::new();
+                for token in preset_arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let p = PiiPreset::from_name(token)
+                        .ok_or_else(|| anyhow!("unknown PII preset '{token}' (expected credit_card|iban|ssn|email|phone|ipv4|all)"))?;
+                    list.push(p);
+                }
+                list
+            };
+            let mut custom_pattern: Option<String> = None;
+            let mut scrub_meta = true;
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--custom" => {
+                        i += 1;
+                        custom_pattern = Some(arg(&args, i, "pattern")?.to_string());
+                    }
+                    "--no-meta" => scrub_meta = false,
+                    other => return Err(anyhow!("unknown flag for redact-pii: {other}")),
+                }
+                i += 1;
+            }
+            let (bytes, rep) = redact_pii(
+                &doc,
+                &presets,
+                custom_pattern.as_deref(),
+                scrub_meta,
+                "AcroForge CLI",
+            )?;
+            write_out(out, &bytes)?;
+            println!(
+                "Redacted {} PII match(es): {:?}",
+                rep.redacted_count, rep.by_preset
+            );
+        }
+        "sanitize" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let mut opts = SanitizeOptions::default();
+            for flag in args.iter().skip(3) {
+                match flag.as_str() {
+                    "--keep-links" => opts.remove_links = false,
+                    "--keep-annots" => opts.remove_annotations = false,
+                    "--keep-metadata" => opts.remove_metadata = false,
+                    "--keep-attachments" => opts.remove_embedded_files = false,
+                    other => return Err(anyhow!("unknown flag for sanitize: {other}")),
+                }
+            }
+            let (bytes, rep) = sanitize_pdf(&doc, &opts)?;
+            write_out(out, &bytes)?;
+            println!(
+                "Sanitized ({} -> {} bytes): js={} actions={} links={} attachments={} metadata={} annots={} hidden_layers={} thumbnails={}",
+                rep.before_bytes,
+                rep.after_bytes,
+                rep.js_removed,
+                rep.actions_removed,
+                rep.links_removed,
+                rep.attachments_removed,
+                rep.metadata_scrubbed,
+                rep.annotations_removed,
+                rep.hidden_layers_removed,
+                rep.thumbnails_removed
+            );
+        }
+        "repair" => {
+            let in_path = arg(&args, 1, "in.pdf")?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let force = args.iter().skip(3).any(|a| a == "--force");
+            let raw = std::fs::read(in_path).with_context(|| format!("failed to read {in_path}"))?;
+            let opts = RepairOptions {
+                force,
+                password: None,
+            };
+            let (bytes, rep) = repair_pdf_with_options(&raw, &opts)?;
+            write_out(out, &bytes)?;
+            println!(
+                "Repaired: recovered={} gen_fixes={} rebuilt_xref={} had_sigs={} forced={} unreadable={:?}",
+                rep.recovered_objects,
+                rep.generation_fixes,
+                rep.rebuilt_xref,
+                rep.had_signatures,
+                rep.forced_signed_rewrite,
+                rep.unreadable_objects
+            );
+            for line in &rep.repair_log {
+                println!("  - {line}");
+            }
+        }
+        "scan-clean" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let mut opts = ScanCleanOptions::default();
+            for flag in args.iter().skip(3) {
+                match flag.as_str() {
+                    "--no-deskew" => opts.deskew = false,
+                    "--no-despeckle" => opts.despeckle = false,
+                    "--no-bg" => opts.background_whiten = false,
+                    "--no-shadow" => opts.shadow_remove = false,
+                    other => return Err(anyhow!("unknown flag for scan-clean: {other}")),
+                }
+            }
+            let (bytes, rep) = clean_scanned_pdf(&doc, &opts)?;
+            write_out(out, &bytes)?;
+            println!(
+                "Scan cleaned: pages={} images={} max_skew={:.2}deg speckles_removed={}",
+                rep.pages_processed,
+                rep.images_cleaned,
+                rep.max_skew_deg_corrected,
+                rep.total_speckles_removed
+            );
+        }
+        "detect-forms" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let (bytes, rep) = identify_and_create_forms(&doc, &FormDetectOptions::default())?;
+            write_out(out, &bytes)?;
+            println!(
+                "Detected forms: pages={} text_fields={} checkboxes={} skipped_overlaps={}",
+                rep.pages_scanned, rep.text_fields_added, rep.checkboxes_added, rep.skipped_overlaps
+            );
+        }
+        "pipeline" => {
+            let recipe_path = arg(&args, 1, "recipe.json")?;
+            let input_path = PathBuf::from(arg(&args, 2, "input")?);
+            let output_path = PathBuf::from(arg(&args, 3, "output")?);
+            let recipe_json = std::fs::read_to_string(recipe_path)
+                .with_context(|| format!("failed to read {recipe_path}"))?;
+            let mut recipe = PipelineRecipe::from_json(&recipe_json)?;
+            if args.iter().skip(4).any(|a| a == "--dry-run") {
+                recipe.dry_run = true;
+            }
+            if input_path.is_dir() {
+                let rep = run_pipeline_directory(&input_path, &output_path, &recipe)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                let raw = std::fs::read(&input_path)
+                    .with_context(|| format!("failed to read {}", input_path.display()))?;
+                let fname = input_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let (out_bytes, rep) = run_pipeline_bytes(&raw, &fname, &recipe)?;
+                if !recipe.dry_run {
+                    std::fs::write(&output_path, &out_bytes)
+                        .with_context(|| format!("failed to write {}", output_path.display()))?;
+                    println!(
+                        "Wrote {} ({} bytes)",
+                        output_path.display(),
+                        out_bytes.len()
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        }
+        "pdfa-check" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let std_kind = match args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
+                None | Some("a2b") | Some("pdfa") | Some("pdfa-2b") => PdfStandard::PdfA2b,
+                Some("x1a") | Some("pdfx-1a") => PdfStandard::PdfX1a,
+                Some("x4") | Some("pdfx-4") => PdfStandard::PdfX4,
+                Some(other) => return Err(anyhow!("unknown standard '{other}' (expected a2b|x1a|x4)")),
+            };
+            let rep = validate_standard(&doc, std_kind);
+            println!(
+                "[{}] {} | XMP={} (part={:?} conf={:?}) | OutputIntent={} ICC={} | Fonts={}/{} embedded",
+                if rep.compliant { "COMPLIANT" } else { "NON-COMPLIANT" },
+                rep.standard,
+                rep.xmp_present,
+                rep.pdfaid_part,
+                rep.pdfaid_conformance,
+                rep.output_intent_present,
+                rep.icc_profile_present,
+                rep.fonts_total.saturating_sub(rep.fonts_non_embedded),
+                rep.fonts_total
+            );
+            for c in &rep.checks {
+                println!("  [{:?}] {} — {}", c.severity, c.rule, c.detail);
+            }
+        }
+        "pdfa-convert" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let out = arg(&args, 2, "out.pdf")?;
+            let title = args.get(3).map(String::as_str).unwrap_or("PDF/A-2b Document");
+            let (bytes, rep) = convert_to_pdfa2b(&doc, title)?;
+            write_out(out, &bytes)?;
+            println!(
+                "PDF/A-2b: compliant={} xmp={} output_intent={} icc={}",
+                rep.compliant, rep.xmp_present, rep.output_intent_present, rep.icc_profile_present
+            );
+        }
+        "comments-fdf" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let fdf = export_comments_fdf(&doc)?;
+            write_out(arg(&args, 2, "out.fdf")?, &fdf)?;
+        }
+        "comments-fdf-import" => {
+            let doc = read_doc(arg(&args, 1, "in.pdf")?)?;
+            let fdf_path = arg(&args, 2, "in.fdf")?;
+            let fdf_bytes = std::fs::read(fdf_path).with_context(|| format!("failed to read {fdf_path}"))?;
+            let (bytes, n) = import_comments_fdf(&doc, &fdf_bytes)?;
+            write_out(arg(&args, 3, "out.pdf")?, &bytes)?;
+            println!("Imported {n} FDF comment(s).");
         }
         other => {
             eprintln!("Unknown command: {other}");

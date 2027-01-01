@@ -15,13 +15,13 @@ Built by **Tervixa Forge**, the software & AI discipline of **Tervixa.corp** (`B
 
 | Crate / App | Role |
 |---|---|
-| `crates/cos` | Core PDF object model, lexer, tolerant parser, xref tables/streams, object streams, stream filters, `PdfBuilder`, `IncrementalWriter`, and Standard Security Handler (RC4-128, AES-128, AES-256). |
+| `crates/cos` | Core PDF object model, lexer, tolerant parser, xref tables/streams, hardened repair/xref rebuild (`repair_pdf`), signed-save guard, object streams, stream filters, `PdfBuilder`, `IncrementalWriter`, and Standard Security Handler (RC4-128, AES-128, AES-256). |
 | `crates/render` | Page tree resolution, inherited attributes, `/Rotate` geometry, content-stream interpreter (`tiny-skia`), text glyph extraction, and annotation rendering. |
-| `crates/ops` | Lossless structural page operations (merge, split, rotate, reorder, move, delete, extract, insert, replace, duplicate, reverse, crop, page boxes), watermarks, headers & footers, Bates numbering, printer marks, backgrounds, and text overlays. |
-| `crates/doc` | Editing session with 40-step undo/redo & atomic saves; annotations & stamps; XFDF comment exchange; AcroForm reading, creation, filling, reset, CSV/XFDF, flattening; bookmarks; metadata & font/image/layer inventory; embedded attachments; create PDF (blank, images, text/Markdown); image overlays; exports (PNG, JPEG, TIFF, SVG, TXT, HTML, Markdown, RTF, DOCX, XML, CSV); password protection; permanent redaction (non-incremental rewrite + metadata scrub); SHA-256 `/ByteRange` digital signing & tamper verification; accessibility audit & auto-tagging; print-production preflight, grayscale conversion, hairline fix & output preview; document comparison (text diff + pixel heatmap); PDF optimizer (reachability GC + Flate compression); calibrated measurement tools. |
-| `crates/ui` | Native **Slint 1.19** (`theme.slint`, `main.slint`) desktop interface styled after modern Adobe Acrobat Pro DC with Tervixa Forge branding, dark/light themes, vector SVG icons, multi-tab strip, Home dashboard, collapsible All Tools drawer with live sub-panels, quick-action tool rail, Organize grid view, Compare redline view, Find bar (`Ctrl+F`), Command Palette (`Ctrl+K`), right inspector panels, modals, toast feedback, and persisted preferences/recent files. Pure Rust `femtovg` OpenGL renderer with automatic CPU software fallback. |
+| `crates/ops` | Lossless structural page operations (merge, split, rotate, reorder, move, delete, extract, insert, replace, duplicate, reverse, crop, page boxes), print imposition (N-Up 2/4/9/16-up, saddle-stitch booklet, poster/tile split), CropBox-clipped PDF-page stamps & watermarks, headers & footers, Bates numbering, printer marks, backgrounds, and text overlays. |
+| `crates/doc` | Editing session with 40-step undo/redo & atomic saves; annotations & upright stamps on rotated pages; rich XFDF 3.0 & FDF comment exchange; AcroForm reading, creation, auto-detection ("Identify Forms"), filling, reset, CSV/XFDF, flattening; bookmarks; metadata & font/image/layer inventory; embedded attachments; create PDF (blank, images, text/Markdown); image overlays; exports (PNG, JPEG, TIFF, SVG, TXT, HTML, Markdown, RTF, DOCX, XLSX, PPTX, XML, CSV); password protection; permanent literal & PII regex redaction (Luhn/IBAN Mod-97/SSN/email/phone/IPv4 + metadata scrub) & document sanitization; SHA-256/Ed25519 `/ByteRange` digital signing & tamper verification; accessibility audit & auto-tagging; scan cleanup (deskew, despeckle, background & shadow removal); PDF/A-2b & PDF/X-1a/4 validation + PDF/A-2b conversion; JSON batch action pipelines; print-production preflight, grayscale conversion, hairline fix & output preview; document comparison (text diff + pixel heatmap); PDF optimizer (reachability GC + Flate compression); calibrated measurement tools. |
+| `crates/ui` | Native **Slint 1.19** (`theme.slint`, `widgets.slint`, `main.slint`) desktop interface styled with AcroForge Design System v2.0 (flat matte tonal surfaces, floating islands, zero gradients), Tervixa Forge branding, dark/light themes, vector SVG icons, multi-tab strip, Home dashboard, collapsible All Tools drawer with live sub-panels, quick-action tool rail, Organize grid view, Imposition & Batch Pipeline modals, Compare redline view, Find bar (`Ctrl+F`), Command Palette (`Ctrl+K`), right inspector panels, modals, toast feedback, and persisted preferences/recent files. Pure Rust `femtovg` OpenGL renderer with automatic CPU software fallback. |
 | `apps/acroforge` | Native desktop application binary (`acroforge.exe`). Accepts an optional PDF file path argument. |
-| `apps/acroforge-cli` | Headless CLI (`acroforge-cli.exe`) exposing 50 PDF commands for automation and scripting. |
+| `apps/acroforge-cli` | Headless CLI (`acroforge-cli.exe`) exposing 63 PDF commands for automation and scripting. |
 
 > **Note:** Legacy crates under `crates/engine/` and `crates/ui-egui/` remain on disk for reference and are not part of the active Slint workspace in `Cargo.toml`.
 
@@ -58,6 +58,20 @@ acroforge-cli redact-search report.pdf "Quarterly" redacted.pdf
 acroforge-cli compare report.pdf redacted.pdf diff.png
 acroforge-cli optimize redacted.pdf optimized.pdf
 acroforge-cli export report.pdf docx report.docx
+acroforge-cli export report.pdf xlsx report.xlsx
+acroforge-cli export report.pdf pptx report.pptx
+acroforge-cli n-up report.pdf 4 report_4up.pdf
+acroforge-cli booklet report.pdf report_booklet.pdf
+acroforge-cli poster report.pdf 2 2 report_poster.pdf
+acroforge-cli redact-pii report.pdf all report_pii_clean.pdf
+acroforge-cli sanitize report.pdf report_sanitized.pdf
+acroforge-cli repair report.pdf report_repaired.pdf
+acroforge-cli scan-clean report.pdf report_clean.pdf
+acroforge-cli detect-forms report.pdf report_forms.pdf
+acroforge-cli pdfa-check report.pdf a2b
+acroforge-cli pdfa-convert report.pdf report_pdfa.pdf "Quarterly Report"
+acroforge-cli comments-fdf report.pdf comments.fdf
+acroforge-cli pipeline recipe.json report.pdf report_macro.pdf --dry-run
 acroforge-cli a11y report.pdf --fix tagged.pdf "Quarterly Report"
 acroforge-cli inspect signed.pdf --json
 ```

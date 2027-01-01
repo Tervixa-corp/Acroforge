@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::filter::{self, DecodeParms};
-use crate::lexer::{is_regular, is_whitespace, Lexer, Token};
+use crate::lexer::{is_whitespace, Lexer, Token};
 use crate::object::{Dict, Object, Ref, Stream};
 use crate::security::SecurityHandler;
 
@@ -51,6 +51,12 @@ pub struct Document {
     trailer: Dict,
     /// Human-readable notes about repairs performed while loading.
     pub repairs: Vec<String>,
+    /// Object numbers that failed to parse or could not be recovered during loading.
+    unreadable_objects: Vec<u32>,
+    /// Count of xref generation mismatches corrected against object headers.
+    generation_fixes: usize,
+    /// True if an object-header scan / xref rebuild was performed while loading.
+    rebuilt_xref: bool,
     /// Version from the `%PDF-x.y` header, e.g. "1.7".
     pub version: String,
     /// Active security handler, when the file is encrypted.
@@ -84,15 +90,38 @@ impl Document {
             resolve_depth: Cell::new(0),
             trailer: Dict::new(),
             repairs: Vec::new(),
+            unreadable_objects: Vec::new(),
+            generation_fixes: 0,
+            rebuilt_xref: false,
             version,
             crypt: None,
             encrypt_num: None,
             id0: Vec::new(),
         };
-        doc.load_xref_chain();
+        let load_res = doc.load_xref_chain();
+        doc.repairs.extend(load_res.log);
+        if let Some(msg) = crate::repair::detect_truncated_trailing_update(&doc.data) {
+            doc.repairs.push(msg);
+            doc.scan_and_merge_missing_objects(false);
+        }
+        let missing_root_entry = match doc.trailer.get("Root") {
+            Some(Object::Ref(r)) => !doc.xref.contains_key(&r.num),
+            _ => true,
+        };
         if doc.xref.is_empty() || doc.trailer.get("Root").is_none() {
             doc.rebuild_xref();
+        } else if load_res.needs_repair || missing_root_entry {
+            if missing_root_entry {
+                if let Some(Object::Ref(r)) = doc.trailer.get("Root") {
+                    doc.repairs.push(format!(
+                        "trailer /Root {r} missing from cross-reference index (possible missing /Prev); scanning file"
+                    ));
+                }
+            }
+            doc.scan_and_merge_missing_objects(true);
         }
+        doc.validate_xref_headers();
+        doc.check_missing_prev_reachable();
         doc.id0 = first_id(&doc.trailer);
         if let Some(enc) = doc.trailer.get("Encrypt").cloned() {
             let num = match &enc {
@@ -156,61 +185,208 @@ impl Document {
         self.data.is_empty()
     }
 
-    fn load_xref_chain(&mut self) {
-        if let Some((xref, trailer)) = read_xref_summary(&self.data) {
-            self.xref = xref;
-            self.trailer = trailer;
+    /// Human-readable log of anomalies detected and repairs performed while loading.
+    pub fn repair_log(&self) -> &[String] {
+        &self.repairs
+    }
+
+    /// Object numbers that failed to parse or could not be recovered while loading.
+    pub fn unreadable_objects(&self) -> &[u32] {
+        &self.unreadable_objects
+    }
+
+    pub(crate) fn generation_fixes(&self) -> usize {
+        self.generation_fixes
+    }
+
+    pub(crate) fn rebuilt_xref(&self) -> bool {
+        self.rebuilt_xref
+    }
+
+    pub(crate) fn encrypt_object_number(&self) -> Option<u32> {
+        self.encrypt_num
+    }
+
+    /// True if the document contains any digital signature dictionaries or signed `/FT /Sig` fields.
+    pub fn has_signatures(&self) -> bool {
+        crate::repair::detect_signatures(self)
+    }
+
+    fn load_xref_chain(&mut self) -> XrefLoadResult {
+        let res = load_xref_with_log(&self.data);
+        self.xref = res.xref.clone();
+        self.trailer = res.trailer.clone();
+        res
+    }
+
+    /// Validate `InFile` xref entries against their on-disk `N G obj` headers,
+    /// correcting generation mismatches and recovering skewed entries from scan.
+    fn validate_xref_headers(&mut self) {
+        let entries: Vec<(u32, u64, u16)> = self
+            .xref
+            .iter()
+            .filter_map(|(&num, e)| match e {
+                XrefEntry::InFile { offset, gen } => Some((num, *offset, *gen)),
+                _ => None,
+            })
+            .collect();
+        let mut need_scan = false;
+        let mut bad_nums = Vec::new();
+        for (num, offset, gen) in entries {
+            let off = offset as usize;
+            if off >= self.data.len() {
+                self.repairs.push(format!(
+                    "object {num} xref offset {offset} is past end of file ({} bytes)",
+                    self.data.len()
+                ));
+                bad_nums.push(num);
+                need_scan = true;
+                continue;
+            }
+            match crate::repair::peek_object_header(&self.data, off) {
+                Some((hdr_num, hdr_gen)) if hdr_num == num => {
+                    if hdr_gen != gen {
+                        self.xref.insert(
+                            num,
+                            XrefEntry::InFile {
+                                offset,
+                                gen: hdr_gen,
+                            },
+                        );
+                        self.generation_fixes += 1;
+                        self.repairs.push(format!(
+                            "object {num} generation mismatch: xref listed {gen}, header is {hdr_gen}; updated"
+                        ));
+                    }
+                }
+                Some((hdr_num, hdr_gen)) => {
+                    self.repairs.push(format!(
+                        "object {num} xref offset {offset} points to {hdr_num} {hdr_gen} obj; scanning file"
+                    ));
+                    bad_nums.push(num);
+                    need_scan = true;
+                }
+                None => {
+                    self.repairs.push(format!(
+                        "object {num} xref offset {offset} lacks valid object header; scanning file"
+                    ));
+                    bad_nums.push(num);
+                    need_scan = true;
+                }
+            }
         }
+        if need_scan {
+            for num in bad_nums {
+                self.xref.remove(&num);
+            }
+            self.scan_and_merge_missing_objects(true);
+        }
+    }
+
+    /// Detect missing `/Prev` pointers where `/Root` exists in the head xref but
+    /// objects referenced by `/Root` or `/Pages` are absent from the index.
+    fn check_missing_prev_reachable(&mut self) {
+        if self.trailer.contains_key("Prev") {
+            return;
+        }
+        let Some(root_ref) = self.catalog_ref() else {
+            return;
+        };
+        let mut missing_found = false;
+        let mut stack = vec![root_ref];
+        let mut seen = HashSet::new();
+        while let Some(r) = stack.pop() {
+            if !seen.insert(r.num) || seen.len() > 2_000 {
+                continue;
+            }
+            if !self.xref.contains_key(&r.num) {
+                missing_found = true;
+                break;
+            }
+            let Ok(obj) = self.get_ref(r) else {
+                continue;
+            };
+            let mut next_refs = Vec::new();
+            collect_direct_refs(&obj, &mut next_refs);
+            for nr in next_refs {
+                if !self.xref.contains_key(&nr.num) {
+                    missing_found = true;
+                    break;
+                }
+                if seen.len() + stack.len() < 2_000 {
+                    stack.push(nr);
+                }
+            }
+            if missing_found {
+                break;
+            }
+        }
+        if missing_found {
+            self.repairs.push(
+                "referenced objects missing from cross-reference index (possible missing /Prev); scanning file".into(),
+            );
+            self.scan_and_merge_missing_objects(true);
+        }
+    }
+
+    /// Scan object headers and merge any missing/unindexed valid objects into `self.xref`.
+    fn scan_and_merge_missing_objects(&mut self, mark_rebuilt: bool) {
+        let (headers, unreadable, scan_log) = crate::repair::scan_object_headers(&self.data);
+        if mark_rebuilt {
+            self.rebuilt_xref = true;
+        }
+        let mut merged = 0usize;
+        for (num, hdr) in headers {
+            if !self.xref.contains_key(&num) {
+                self.xref.insert(
+                    num,
+                    XrefEntry::InFile {
+                        offset: hdr.offset,
+                        gen: hdr.gen,
+                    },
+                );
+                merged += 1;
+            }
+        }
+        if merged > 0 {
+            self.repairs
+                .push(format!("recovered {merged} unindexed object(s) by scanning file"));
+        }
+        for num in unreadable {
+            if !self.unreadable_objects.contains(&num) {
+                self.unreadable_objects.push(num);
+            }
+        }
+        self.unreadable_objects.sort_unstable();
+        self.repairs.extend(scan_log);
+        self.cache.borrow_mut().clear();
     }
 
     /// Rebuild the cross-reference index by scanning every `N G obj` header.
     /// Used when the file is damaged or truncated.
     fn rebuild_xref(&mut self) {
+        self.rebuilt_xref = true;
         self.repairs.push("cross-reference index rebuilt by scanning objects".into());
         self.xref.clear();
         self.cache.borrow_mut().clear();
-        let data = &self.data;
-        let mut i = 0usize;
-        while i + 3 < data.len() {
-            // Skip to a digit.
-            if !data[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            // Must be at a token boundary.
-            if start > 0 && is_regular(data[start - 1]) {
-                i += 1;
-                continue;
-            }
-            let mut j = i;
-            while j < data.len() && data[j].is_ascii_digit() {
-                j += 1;
-            }
-            let num: u32 = match std::str::from_utf8(&data[i..j]).ok().and_then(|s| s.parse().ok()) {
-                Some(v) => v,
-                None => {
-                    i = j;
-                    continue;
-                }
-            };
-            let mut lex = Lexer::at(data, j);
-            lex.skip_whitespace();
-            let gen = match lex.next_token() {
-                Ok(Token::Int(g)) if (0..=65535).contains(&g) => g as u16,
-                _ => {
-                    i = j;
-                    continue;
-                }
-            };
-            lex.skip_whitespace();
-            if !lex.starts_with(b"obj") {
-                i = j;
-                continue;
-            }
-            self.xref.insert(num, XrefEntry::InFile { offset: start as u64, gen });
-            i = lex.pos + 3;
+        let (headers, unreadable, scan_log) = crate::repair::scan_object_headers(&self.data);
+        for (num, hdr) in headers {
+            self.xref.insert(
+                num,
+                XrefEntry::InFile {
+                    offset: hdr.offset,
+                    gen: hdr.gen,
+                },
+            );
         }
+        for num in unreadable {
+            if !self.unreadable_objects.contains(&num) {
+                self.unreadable_objects.push(num);
+            }
+        }
+        self.unreadable_objects.sort_unstable();
+        self.repairs.extend(scan_log);
+        let data = &self.data;
 
         // Recover a trailer: prefer a real `/Root`, fall back to a Catalog scan.
         let mut trailer: Dict = Dict::new();
@@ -541,7 +717,7 @@ impl Document {
 
 /// Parse `N G obj ... endobj` directly from a byte slice, optionally resolving
 /// indirect `/Length` references via `doc`.
-fn parse_indirect_at_in(
+pub(crate) fn parse_indirect_at_in(
     data: &[u8],
     offset: usize,
     doc: Option<&Document>,
@@ -646,54 +822,141 @@ fn parse_indirect_at_in(
     Ok((obj, r))
 }
 
+/// Result of walking the cross-reference chain, including diagnostic repair notes.
+#[derive(Default)]
+pub(crate) struct XrefLoadResult {
+    pub(crate) xref: HashMap<u32, XrefEntry>,
+    pub(crate) trailer: Dict,
+    pub(crate) loaded_head: bool,
+    pub(crate) needs_repair: bool,
+    pub(crate) log: Vec<String>,
+}
+
 /// Read the cross-reference chain and merged trailer directly from `data`
 /// without decoding object streams or triggering brute-force repair.
 ///
 /// Returns `None` if `startxref` is missing or the head xref section cannot be parsed.
 pub(crate) fn read_xref_summary(data: &[u8]) -> Option<(HashMap<u32, XrefEntry>, Dict)> {
-    let start = crate::writer::find_startxref(data)?;
-    let mut xref: HashMap<u32, XrefEntry> = HashMap::new();
-    let mut trailer = Dict::new();
+    let res = load_xref_with_log(data);
+    res.loaded_head.then_some((res.xref, res.trailer))
+}
+
+/// Walk the `/Prev` and hybrid `/XRefStm` chains while recording any truncation,
+/// missing pointer, loop, or parse failure into `XrefLoadResult::log`.
+pub(crate) fn load_xref_with_log(data: &[u8]) -> XrefLoadResult {
+    let mut res = XrefLoadResult::default();
+    let Some(start) = crate::writer::find_startxref(data) else {
+        res.needs_repair = true;
+        res.log
+            .push("missing or unreadable startxref marker".into());
+        return res;
+    };
     let mut visited = HashSet::new();
     let mut next = Some(start);
-    let mut loaded_head = false;
     while let Some(off) = next {
-        if !visited.insert(off) || off as usize >= data.len() {
+        if !visited.insert(off) {
+            res.needs_repair = true;
+            res.log
+                .push(format!("cyclic /Prev cross-reference offset {off}"));
+            break;
+        }
+        if off as usize >= data.len() {
+            res.needs_repair = true;
+            if !res.loaded_head {
+                res.log.push(format!(
+                    "startxref offset {off} is past end of file ({} bytes)",
+                    data.len()
+                ));
+            } else {
+                res.log.push(format!(
+                    "/Prev offset {off} is past end of file ({} bytes)",
+                    data.len()
+                ));
+            }
             break;
         }
         match read_xref_section_in(data, off) {
             Ok((entries, sec_trailer)) => {
-                loaded_head = true;
+                res.loaded_head = true;
                 for (num, e) in entries {
                     // Earlier sections win: the chain is newest-first.
-                    xref.entry(num).or_insert(e);
+                    res.xref.entry(num).or_insert(e);
                 }
-                let prev = sec_trailer
-                    .get("Prev")
-                    .and_then(|o| o.as_i64())
-                    .filter(|&p| p >= 0)
-                    .map(|p| p as u64);
-                let xref_stm = sec_trailer
-                    .get("XRefStm")
-                    .and_then(|o| o.as_i64())
-                    .filter(|&p| p >= 0)
-                    .map(|p| p as u64);
-                for (k, v) in &sec_trailer {
-                    trailer.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                if let Some(xs) = xref_stm {
-                    if let Ok((e2, _)) = read_xref_section_in(data, xs) {
-                        for (num, e) in e2 {
-                            xref.entry(num).or_insert(e);
+                let prev = match sec_trailer.get("Prev") {
+                    None => None,
+                    Some(o) => match o.as_i64() {
+                        Some(p) if p >= 0 => Some(p as u64),
+                        _ => {
+                            res.needs_repair = true;
+                            res.log.push("invalid /Prev entry in trailer".into());
+                            None
+                        }
+                    },
+                };
+                if let Some(xs_obj) = sec_trailer.get("XRefStm") {
+                    match xs_obj.as_i64() {
+                        Some(xs) if xs >= 0 && (xs as usize) < data.len() => {
+                            match read_xref_section_in(data, xs as u64) {
+                                Ok((e2, _)) => {
+                                    for (num, e) in e2 {
+                                        res.xref.entry(num).or_insert(e);
+                                    }
+                                }
+                                Err(e) => {
+                                    res.needs_repair = true;
+                                    res.log.push(format!(
+                                        "failed to read hybrid /XRefStm at offset {xs}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {
+                            res.needs_repair = true;
+                            res.log.push(
+                                "invalid or out-of-range hybrid /XRefStm offset in trailer".into(),
+                            );
                         }
                     }
                 }
+                for (k, v) in &sec_trailer {
+                    res.trailer.entry(k.clone()).or_insert_with(|| v.clone());
+                }
                 next = prev;
             }
-            Err(_) => break,
+            Err(e) => {
+                res.needs_repair = true;
+                if !res.loaded_head {
+                    res.log.push(format!(
+                        "failed to parse cross-reference section at offset {off}: {e}"
+                    ));
+                } else {
+                    res.log.push(format!(
+                        "failed to parse /Prev cross-reference section at offset {off}: {e}"
+                    ));
+                }
+                break;
+            }
         }
     }
-    loaded_head.then_some((xref, trailer))
+    res
+}
+
+fn collect_direct_refs(obj: &Object, out: &mut Vec<Ref>) {
+    let mut stack = vec![obj];
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        seen += 1;
+        if seen > 4_096 {
+            break;
+        }
+        match cur {
+            Object::Ref(r) => out.push(*r),
+            Object::Array(items) => stack.extend(items.iter()),
+            Object::Dict(d) => stack.extend(d.values()),
+            Object::Stream(s) => stack.extend(s.dict.values()),
+            _ => {}
+        }
+    }
 }
 
 fn read_xref_section_in(data: &[u8], offset: u64) -> Result<(Vec<(u32, XrefEntry)>, Dict)> {

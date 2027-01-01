@@ -1006,6 +1006,144 @@ pub fn add_goto_link(
     editor.finish()
 }
 
+/// Add a framed stamp label that stays upright on 0°/90°/180°/270° rotated pages.
+pub fn add_stamp_upright(
+    doc: &Document,
+    page_index: usize,
+    rect_display: [f64; 4],
+    label: &str,
+    color: (f32, f32, f32),
+    author: &str,
+) -> Result<Vec<u8>> {
+    let nodes = collect_pages(doc)?;
+    let node = nodes
+        .get(page_index)
+        .ok_or_else(|| Error::Unsupported(format!("page {page_index} does not exist")))?;
+    let page_ref = node
+        .r
+        .ok_or_else(|| Error::Unsupported("page is not indirect".into()))?;
+    let (ux0, uy0) = acroforge_ops::display_to_user(node, rect_display[0], rect_display[3]);
+    let (ux1, uy1) = acroforge_ops::display_to_user(node, rect_display[2], rect_display[1]);
+    let rect_raw = [ux0.min(ux1), uy0.min(uy1), ux0.max(ux1), uy0.max(uy1)];
+    let rot = ((node.rotate() % 360) + 360) % 360;
+    let (mut dw, mut dh) = if rot == 90 || rot == 270 {
+        (
+            (rect_raw[3] - rect_raw[1]).abs(),
+            (rect_raw[2] - rect_raw[0]).abs(),
+        )
+    } else {
+        (
+            (rect_raw[2] - rect_raw[0]).abs(),
+            (rect_raw[3] - rect_raw[1]).abs(),
+        )
+    };
+    dw = dw.max(80.0);
+    dh = dh.max(26.0);
+
+    // Counter-rotate the Form XObject appearance so the viewer's clockwise /Rotate
+    // leaves the stamp text upright on every page orientation.
+    let (uw, uh, cm) = match rot {
+        90 => (dh, dw, format!("0 1 -1 0 {dh:.2} 0 cm\n")),
+        180 => (dw, dh, format!("-1 0 0 -1 {dw:.2} {dh:.2} cm\n")),
+        270 => (dh, dw, format!("0 -1 1 0 0 {dw:.2} cm\n")),
+        _ => (dw, dh, String::new()),
+    };
+    let rect = [rect_raw[0], rect_raw[1], rect_raw[0] + uw, rect_raw[1] + uh];
+
+    let (r, g, b) = color;
+    let upper = label.trim().to_uppercase();
+    let fs = (dh * 0.45).clamp(9.0, 24.0);
+    let est_w = upper.chars().count() as f64 * fs * 0.60;
+    let tx = ((dw - est_w) * 0.5).max(4.0);
+    let ty = (dh - fs * 0.72) * 0.5;
+    let now = crate::metadata::now_pdf_date();
+
+    let mut writer = crate::metadata::incremental_writer(doc);
+    let font_ref = writer.allocate(Object::dict([
+        ("Type", Object::name("Font")),
+        ("Subtype", Object::name("Type1")),
+        ("BaseFont", Object::name("Helvetica-Bold")),
+        ("Encoding", Object::name("WinAnsiEncoding")),
+    ]));
+    let mut fonts = Dict::new();
+    fonts.insert("AFSt".into(), Object::Ref(font_ref));
+    let mut res = Dict::new();
+    res.insert("Font".into(), Object::Dict(fonts));
+
+    let ap_stream = format!(
+        "q\n{cm}{r:.3} {g:.3} {b:.3} RG\n2 w\n1 1 {:.2} {:.2} re S\n\
+         {r:.3} {g:.3} {b:.3} rg\nBT /AFSt {fs:.2} Tf 1 0 0 1 {tx:.2} {ty:.2} Tm ({}) Tj ET\nQ\n",
+        dw - 2.0,
+        dh - 2.0,
+        escape_pdf(&upper)
+    );
+    let mut ap_dict = Dict::new();
+    ap_dict.insert("Type".into(), Object::name("XObject"));
+    ap_dict.insert("Subtype".into(), Object::name("Form"));
+    ap_dict.insert(
+        "BBox".into(),
+        Object::Array(vec![
+            Object::Int(0),
+            Object::Int(0),
+            Object::Real(uw),
+            Object::Real(uh),
+        ]),
+    );
+    ap_dict.insert("Resources".into(), Object::Dict(res));
+    let ap_ref = writer.allocate(Object::Stream(Stream::new(ap_dict, ap_stream.into_bytes())));
+
+    let mut annot = Dict::new();
+    annot.insert("Type".into(), Object::name("Annot"));
+    annot.insert("Subtype".into(), Object::name("Stamp"));
+    annot.insert(
+        "Name".into(),
+        Object::Name(acroforge_cos::Name(upper.replace(' ', ""))),
+    );
+    annot.insert(
+        "Rect".into(),
+        Object::Array(rect.iter().map(|v| Object::Real(*v)).collect()),
+    );
+    annot.insert(
+        "C".into(),
+        Object::Array(vec![
+            Object::Real(r as f64),
+            Object::Real(g as f64),
+            Object::Real(b as f64),
+        ]),
+    );
+    annot.insert("CA".into(), Object::Real(1.0));
+    annot.insert(
+        "BS".into(),
+        Object::dict([
+            ("Type", Object::name("Border")),
+            ("W", Object::Real(2.0)),
+            ("S", Object::name("S")),
+        ]),
+    );
+    annot.insert("Contents".into(), Object::Str(encode_text_string(&upper)));
+    if !author.is_empty() {
+        annot.insert("T".into(), Object::Str(encode_text_string(author)));
+    }
+    annot.insert("M".into(), Object::Str(encode_text_string(&now)));
+    annot.insert("CreationDate".into(), Object::Str(encode_text_string(&now)));
+    annot.insert("F".into(), Object::Int(4));
+    let mut ap = Dict::new();
+    ap.insert("N".into(), Object::Ref(ap_ref));
+    annot.insert("AP".into(), Object::Dict(ap));
+    let annot_ref = writer.allocate(Object::Dict(annot));
+
+    let mut page_dict = node.dict.clone();
+    let mut annots = page_dict
+        .get("Annots")
+        .map(|o| doc.resolve(o))
+        .and_then(|o| o.as_array().map(|a| a.to_vec()))
+        .unwrap_or_default();
+    annots.push(Object::Ref(annot_ref));
+    page_dict.insert("Annots".into(), Object::Array(annots));
+    writer.put(page_ref.num, Object::Dict(page_dict));
+    writer.finish()
+}
+
 /// Remove the annotation at `index` from a page.
 pub fn delete_annot(doc: &Document, page_index: usize, index: usize) -> Result<Vec<u8>> {
     let mut editor = Editor::new(doc, page_index)?;
@@ -1258,5 +1396,46 @@ mod tests {
         let h = mark_appearance(&geom_0, Mark::Highlight, &rects, hb, &AnnotStyle::highlight());
         let hbody = String::from_utf8(h.raw).unwrap();
         assert_eq!(hbody.matches("f\n").count(), 2, "must emit 2 separate fills: {hbody}");
+    }
+
+    #[test]
+    fn add_stamp_upright_counter_rotates_on_rotated_pages() {
+        for (rot, expect_cm, swap_box) in [
+            (0, None, false),
+            (90, Some("0 1 -1 0 "), true),
+            (180, Some("-1 0 0 -1 "), false),
+            (270, Some("0 -1 1 0 "), true),
+        ] {
+            let base = Document::from_bytes(crate::blank_document()).unwrap();
+            let rotated_bytes = if rot == 0 {
+                crate::blank_document()
+            } else {
+                acroforge_ops::rotate_pages(&base, &[0], rot).unwrap()
+            };
+            let d = Document::from_bytes(rotated_bytes).unwrap();
+            let stamped = add_stamp_upright(&d, 0, [50.0, 60.0, 190.0, 100.0], "Approved", (0.1, 0.6, 0.2), "QA").unwrap();
+            let ds = Document::from_bytes(stamped).unwrap();
+            let page = &collect_pages(&ds).unwrap()[0];
+            let annot = ds.resolve(&page.annots()[0]);
+            let ap_n = annot
+                .as_dict()
+                .and_then(|a| a.get("AP"))
+                .map(|o| ds.resolve(o))
+                .and_then(|o| o.as_dict().and_then(|d| d.get("N")).cloned())
+                .map(|o| ds.resolve(&o))
+                .unwrap();
+            let Object::Stream(stream) = ap_n else { panic!("expected stream") };
+            let bbox = stream.dict.get("BBox").and_then(acroforge_ops::rect_of).unwrap();
+            let (bw, bh) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
+            if swap_box {
+                assert!(bh > bw, "rot={rot} should swap BBox w/h: {bbox:?}");
+            } else {
+                assert!(bw > bh, "rot={rot} should keep w > h: {bbox:?}");
+            }
+            let body = String::from_utf8_lossy(&stream.raw);
+            if let Some(cm) = expect_cm {
+                assert!(body.contains(cm), "rot={rot} missing cm {cm}: {body}");
+            }
+        }
     }
 }

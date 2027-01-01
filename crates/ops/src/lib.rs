@@ -21,16 +21,22 @@
 
 pub mod assemble;
 pub mod enhance;
+pub mod impose;
 pub mod pages;
 
 pub use assemble::{assemble, assemble_encrypted, assemble_unencrypted, Plan, PlacedPage};
 pub use enhance::{
     add_background, add_bates_numbering, add_header_footer, add_printer_marks, add_watermark,
-    apply_content_overlay, display_to_user, duplicate_page, insert_blank_page, next_obj_num,
-    overlay_text, page_content_bytes, pdf_escape_ascii, reverse_pages, set_page_box, BatesOptions,
+    apply_content_overlay, build_page_form_xobject, clip_rect_to_media, display_to_user,
+    duplicate_page, insert_blank_page, next_obj_num, overlay_text, page_content_bytes,
+    pdf_escape_ascii, reverse_pages, set_page_box, stamp_pdf_page, BatesOptions,
     HeaderFooterOptions, PageBox, PrinterMarksOptions, WatermarkOptions,
 };
-pub use pages::{collect_pages, page_size, rect_of, PageNode, Rect};
+pub use impose::{
+    booklet_pdf, n_up_pdf, poster_split_pdf, BookletOptions, NUpOptions, PosterOptions,
+    SheetOrientation,
+};
+pub use pages::{clip_crop_to_media, collect_pages, page_size, rect_of, PageNode, Rect};
 
 use acroforge_cos::{Document, Error, Object, Result};
 

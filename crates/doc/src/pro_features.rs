@@ -1616,15 +1616,351 @@ fn user_rect_to_display(node: &PageNode, r: [f64; 4], scale_by_user_unit: bool) 
 }
 
 // ---------------------------------------------------------------------------
-// XFDF Comment Import & Attachment Deletion
+// Rich XFDF 3.0 & FDF Comment/Appearance Round-Tripping
 // ---------------------------------------------------------------------------
 
-/// Import `<text|highlight|stamp|square|circle>` annotations from an Adobe XFDF string.
+const MAX_XFDF_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FDF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_AP_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const MAX_XFDF_ANNOTS: usize = 10_000;
+const MAX_FDF_OBJECTS: usize = 10_000;
+
+fn resolve_inline(doc: &Document, obj: &Object, depth: usize) -> Object {
+    if depth >= 10 {
+        return obj.clone();
+    }
+    let resolved = match obj {
+        Object::Ref(_) => doc.resolve(obj),
+        other => other.clone(),
+    };
+    match resolved {
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|item| resolve_inline(doc, item, depth + 1))
+                .collect(),
+        ),
+        Object::Dict(d) => Object::Dict(
+            d.iter()
+                .map(|(k, v)| (k.clone(), resolve_inline(doc, v, depth + 1)))
+                .collect(),
+        ),
+        Object::Stream(s) => {
+            let d = s
+                .dict
+                .iter()
+                .map(|(k, v)| (k.clone(), resolve_inline(doc, v, depth + 1)))
+                .collect();
+            Object::Stream(Stream::new(d, s.raw))
+        }
+        other => other,
+    }
+}
+
+fn color_to_hex(c: (f32, f32, f32)) -> String {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", to_u8(c.0), to_u8(c.1), to_u8(c.2))
+}
+
+fn parse_hex_color(s: &str) -> Option<(f32, f32, f32)> {
+    let h = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+    Some((r, g, b))
+}
+
+fn subtype_tag_to_pdf(tag: &str) -> &'static str {
+    match tag {
+        "text" => "Text",
+        "highlight" => "Highlight",
+        "underline" => "Underline",
+        "strikeout" => "StrikeOut",
+        "squiggly" => "Squiggly",
+        "stamp" => "Stamp",
+        "square" => "Square",
+        "circle" => "Circle",
+        "freetext" => "FreeText",
+        "ink" => "Ink",
+        "line" => "Line",
+        "popup" => "Popup",
+        _ => "Text",
+    }
+}
+
+/// Export all non-widget, non-redact annotations as rich XFDF 3.0 XML including
+/// color, opacity, border width/dash, rotation, author, dates, subject, rich text,
+/// quad points, and base64-encoded `/AP /N` Form XObject appearance streams.
+pub fn export_comments_xfdf_rich(doc: &Document) -> Result<String> {
+    let pages = collect_pages(doc)?;
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n\
+         <annots>\n",
+    );
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        for entry in page.annots() {
+            let resolved = doc.resolve(&entry);
+            let Some(d) = resolved.as_dict() else { continue };
+            let subtype = d.get("Subtype").and_then(|o| o.as_name()).unwrap_or("Text");
+            if subtype == "Widget" || subtype == "Redact" {
+                continue;
+            }
+            let tag = subtype.to_ascii_lowercase();
+            let rect = d
+                .get("Rect")
+                .and_then(acroforge_ops::rect_of)
+                .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+            let str_field = |k: &str| {
+                d.get(k)
+                    .and_then(|o| o.as_str_bytes())
+                    .map(decode_text_string)
+                    .unwrap_or_default()
+            };
+            let title = str_field("T");
+            let contents = str_field("Contents");
+            let subject = str_field("Subj");
+            let date = str_field("M");
+            let creation = str_field("CreationDate");
+            let nm = str_field("NM");
+            let rc = str_field("RC");
+            let name = d.get("Name").and_then(|o| o.as_name()).unwrap_or("");
+            let flags = d.get("F").and_then(|o| o.as_i64());
+            let opacity = d.get("CA").and_then(|o| o.as_f64());
+            let rotation = d.get("Rotate").and_then(|o| o.as_f64());
+
+            let color = d.get("C").and_then(|o| {
+                let arr = o.as_array()?;
+                let v: Vec<f32> = arr.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+                match v.len() {
+                    1 => Some((v[0], v[0], v[0])),
+                    3.. => Some((v[0], v[1], v[2])),
+                    _ => None,
+                }
+            });
+
+            let bs = d.get("BS").map(|o| doc.resolve(o));
+            let bs_dict = bs.as_ref().and_then(|o| o.as_dict());
+            let width = bs_dict.and_then(|b| b.get("W")).and_then(|o| o.as_f64());
+            let dashes = bs_dict
+                .and_then(|b| b.get("D"))
+                .and_then(|o| o.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_f64())
+                        .map(|x| format!("{x:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+
+            out.push_str(&format!(
+                "  <{tag} page=\"{page_idx}\" rect=\"{:.2},{:.2},{:.2},{:.2}\" title=\"{}\"",
+                rect[0], rect[1], rect[2], rect[3], xml_escape(&title)
+            ));
+            if let Some(c) = color {
+                out.push_str(&format!(" color=\"{}\"", color_to_hex(c)));
+            }
+            if let Some(ca) = opacity {
+                out.push_str(&format!(" opacity=\"{ca:.3}\""));
+            }
+            if let Some(w) = width {
+                out.push_str(&format!(" width=\"{w:.2}\""));
+            }
+            if let Some(ref ds) = dashes {
+                if !ds.is_empty() {
+                    out.push_str(&format!(" dashes=\"{ds}\""));
+                }
+            }
+            if let Some(rot) = rotation {
+                out.push_str(&format!(" rotation=\"{rot:.1}\""));
+            }
+            if !date.is_empty() {
+                out.push_str(&format!(" date=\"{}\"", xml_escape(&date)));
+            }
+            if !creation.is_empty() {
+                out.push_str(&format!(" creationdate=\"{}\"", xml_escape(&creation)));
+            }
+            if !subject.is_empty() {
+                out.push_str(&format!(" subject=\"{}\"", xml_escape(&subject)));
+            }
+            if !nm.is_empty() {
+                out.push_str(&format!(" name=\"{}\"", xml_escape(&nm)));
+            } else if !name.is_empty() {
+                out.push_str(&format!(" icon=\"{}\"", xml_escape(name)));
+            }
+            if let Some(fl) = flags {
+                out.push_str(&format!(" flags=\"{fl}\""));
+            }
+            if let Some(q) = d.get("QuadPoints").and_then(|o| o.as_array()) {
+                let vals: Vec<String> = q
+                    .iter()
+                    .filter_map(|x| x.as_f64())
+                    .map(|x| format!("{x:.2}"))
+                    .collect();
+                if !vals.is_empty() {
+                    out.push_str(&format!(" coords=\"{}\"", vals.join(",")));
+                }
+            }
+            out.push('>');
+            out.push_str(&format!("<contents>{}</contents>", xml_escape(&contents)));
+            if !rc.is_empty() {
+                out.push_str(&format!("<contents-richtext>{}</contents-richtext>", xml_escape(&rc)));
+            }
+
+            if let Some(ap_dict) = d
+                .get("AP")
+                .map(|o| doc.resolve(o))
+                .and_then(|o| o.as_dict().cloned())
+            {
+                if let Some(Object::Stream(ap_stream)) = ap_dict.get("N").map(|o| doc.resolve(o)) {
+                    let raw = decode_stream(&ap_stream).unwrap_or_else(|_| ap_stream.raw.clone());
+                    if raw.len() <= MAX_AP_STREAM_BYTES {
+                        let mut clean_dict = Dict::new();
+                        for (k, v) in &ap_stream.dict {
+                            if k != "Filter" && k != "DecodeParms" && k != "Length" {
+                                clean_dict.insert(k.clone(), resolve_inline(doc, v, 0));
+                            }
+                        }
+                        let mut dict_buf = Vec::new();
+                        acroforge_cos::write_object(&Object::Dict(clean_dict), &mut dict_buf);
+                        if dict_buf.len() <= MAX_AP_STREAM_BYTES {
+                            out.push_str(&format!(
+                                "<appearance encoding=\"acroforge-ap-v1\" dict=\"{}\">{}</appearance>",
+                                B64.encode(&dict_buf),
+                                B64.encode(&raw)
+                            ));
+                        }
+                    }
+                }
+            }
+
+            out.push_str(&format!("</{tag}>\n"));
+        }
+    }
+    out.push_str("</annots>\n</xfdf>\n");
+    Ok(out)
+}
+
+fn apply_rich_xfdf_props(doc_bytes: Vec<u8>, page_idx: usize, el: &XmlElement, rc: Option<&str>, ap_stream: Option<Stream>) -> Result<Vec<u8>> {
+    let d = Document::from_bytes(doc_bytes)?;
+    let pages = collect_pages(&d)?;
+    let Some(node) = pages.get(page_idx) else {
+        return Ok(d.raw_bytes().to_vec());
+    };
+    let annots = node.annots();
+    let Some(last_entry) = annots.last() else {
+        return Ok(d.raw_bytes().to_vec());
+    };
+    let Object::Ref(annot_ref) = *last_entry else {
+        return Ok(d.raw_bytes().to_vec());
+    };
+    let Some(mut adict) = d.get_ref(annot_ref).ok().and_then(|o| o.as_dict().cloned()) else {
+        return Ok(d.raw_bytes().to_vec());
+    };
+
+    let mut writer = crate::metadata::incremental_writer(&d);
+    if let Some(c) = el.attr("color").and_then(parse_hex_color) {
+        adict.insert(
+            "C".into(),
+            Object::Array(vec![Object::Real(c.0 as f64), Object::Real(c.1 as f64), Object::Real(c.2 as f64)]),
+        );
+    }
+    if let Some(ca) = el.attr("opacity").and_then(|s| s.parse::<f64>().ok()) {
+        adict.insert("CA".into(), Object::Real(ca.clamp(0.0, 1.0)));
+    }
+    if let Some(rot) = el.attr("rotation").and_then(|s| s.parse::<f64>().ok()) {
+        adict.insert("Rotate".into(), Object::Real(rot));
+    }
+    if let Some(dt) = el.attr("date").filter(|s| !s.is_empty()) {
+        adict.insert("M".into(), Object::Str(encode_text_string(dt)));
+    }
+    if let Some(cdt) = el.attr("creationdate").filter(|s| !s.is_empty()) {
+        adict.insert("CreationDate".into(), Object::Str(encode_text_string(cdt)));
+    }
+    if let Some(subj) = el.attr("subject").filter(|s| !s.is_empty()) {
+        adict.insert("Subj".into(), Object::Str(encode_text_string(subj)));
+    }
+    if let Some(nm) = el.attr("name").filter(|s| !s.is_empty()) {
+        adict.insert("NM".into(), Object::Str(encode_text_string(nm)));
+    }
+    if let Some(icon) = el.attr("icon").filter(|s| !s.is_empty()) {
+        adict.insert("Name".into(), Object::Name(acroforge_cos::Name(icon.to_string())));
+    }
+    if let Some(fl) = el.attr("flags").and_then(|s| s.parse::<i64>().ok()) {
+        adict.insert("F".into(), Object::Int(fl));
+    }
+    if let Some(rc_text) = rc.filter(|s| !s.is_empty()) {
+        adict.insert("RC".into(), Object::Str(encode_text_string(rc_text)));
+    }
+    let width = el.attr("width").and_then(|s| s.parse::<f64>().ok());
+    let dashes: Option<Vec<Object>> = el.attr("dashes").map(|ds| {
+        ds.split(',')
+            .filter_map(|x| x.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(Object::Real)
+            .collect()
+    });
+    if width.is_some() || dashes.as_ref().map(|d| !d.is_empty()).unwrap_or(false) {
+        let mut bs = Dict::new();
+        bs.insert("Type".into(), Object::name("Border"));
+        bs.insert("W".into(), Object::Real(width.unwrap_or(1.0).max(0.0)));
+        if let Some(da) = dashes.filter(|a| !a.is_empty()) {
+            bs.insert("S".into(), Object::name("D"));
+            bs.insert("D".into(), Object::Array(da));
+        } else {
+            bs.insert("S".into(), Object::name("S"));
+        }
+        adict.insert("BS".into(), Object::Dict(bs));
+    }
+    if let Some(ap_s) = ap_stream {
+        let ap_ref = writer.allocate(Object::Stream(ap_s));
+        let mut ap = Dict::new();
+        ap.insert("N".into(), Object::Ref(ap_ref));
+        adict.insert("AP".into(), Object::Dict(ap));
+    }
+    writer.put_ref(annot_ref, Object::Dict(adict));
+    writer.finish()
+}
+
+fn decode_xfdf_appearance(el: &XmlElement) -> Option<Stream> {
+    let ap_el = parse_xml_elements(&el.raw_inner, &["appearance"]).into_iter().next()?;
+    let dict_b64 = ap_el.attr("dict")?;
+    let raw_b64 = ap_el.raw_inner.trim();
+    if dict_b64.len() > MAX_AP_STREAM_BYTES * 2 || raw_b64.len() > MAX_AP_STREAM_BYTES * 2 {
+        return None;
+    }
+    let dict_bytes = B64.decode(dict_b64).ok()?;
+    let raw_bytes = B64.decode(raw_b64).ok()?;
+    if raw_bytes.len() > MAX_AP_STREAM_BYTES {
+        return None;
+    }
+    let mut lex = acroforge_cos::Lexer::new(&dict_bytes);
+    let dict = lex.parse_object().ok()?.as_dict().cloned()?;
+    Some(Stream::new(dict, raw_bytes))
+}
+
+/// Import rich XFDF 3.0 annotations (`text`, `highlight`, `underline`, `strikeout`,
+/// `squiggly`, `stamp`, `square`, `circle`, `freetext`, `ink`, `line`, `popup`),
+/// preserving coordinates, styling, dates, rich text, and base64 `<appearance>` streams.
 pub fn import_comments_xfdf(doc: &Document, xfdf: &str) -> Result<(Vec<u8>, usize)> {
+    if xfdf.len() > MAX_XFDF_BYTES {
+        return Err(Error::Unsupported("XFDF payload exceeds maximum allowed size".into()));
+    }
     let mut bytes = doc.raw_bytes().to_vec();
     let mut count = 0usize;
+    let tags = [
+        "text", "highlight", "underline", "strikeout", "squiggly", "stamp", "square", "circle",
+        "freetext", "ink", "line", "popup",
+    ];
 
-    for el in parse_xml_elements(xfdf, &["text", "highlight", "stamp", "square", "circle"]) {
+    for el in parse_xml_elements(xfdf, &tags) {
+        if count >= MAX_XFDF_ANNOTS {
+            break;
+        }
         let page = el
             .attr("page")
             .and_then(|s| s.parse::<usize>().ok())
@@ -1638,6 +1974,10 @@ pub fn import_comments_xfdf(doc: &Document, xfdf: &str) -> Result<(Vec<u8>, usiz
             .next()
             .map(|c| xml_unescape(&c.raw_inner))
             .unwrap_or_default();
+        let rc = parse_xml_elements(&el.raw_inner, &["contents-richtext"])
+            .into_iter()
+            .next()
+            .map(|c| xml_unescape(&c.raw_inner));
         let user_rect: [f64; 4] = el
             .attr("rect")
             .map(|r| {
@@ -1649,57 +1989,382 @@ pub fn import_comments_xfdf(doc: &Document, xfdf: &str) -> Result<(Vec<u8>, usiz
                 }
             })
             .unwrap_or([72.0, 100.0, 220.0, 130.0]);
+        let ap_stream = decode_xfdf_appearance(&el);
+        let color = el.attr("color").and_then(parse_hex_color).unwrap_or((0.09, 0.34, 0.96));
+        let opacity = el.attr("opacity").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
+        let border = el.attr("width").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.5);
+        let style = AnnotStyle { color, opacity, border };
 
         let d = Document::from_bytes(bytes.clone())?;
         let pages = collect_pages(&d)?;
         let Some(node) = pages.get(page) else { continue };
         let disp_rect = user_rect_to_display(node, user_rect, false);
         let disp_rect_stamp = user_rect_to_display(node, user_rect, true);
-        let next = match el.tag.as_str() {
-            "text" => add_note(&d, page, (disp_rect[0], disp_rect[1]), &contents, &title),
-            "highlight" => add_mark(
-                &d,
-                page,
-                Mark::Highlight,
-                &[disp_rect],
-                &AnnotStyle::highlight(),
-                &contents,
-                &title,
-            ),
-            "stamp" => crate::advanced::add_stamp(
-                &d,
-                page,
-                disp_rect_stamp,
-                if contents.is_empty() { "APPROVED" } else { &contents },
-                (0.09, 0.56, 0.24),
-                &title,
-            ),
-            "square" => add_shape(
-                &d,
-                page,
-                disp_rect,
-                false,
-                &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8),
-                &contents,
-                &title,
-            ),
-            "circle" => add_shape(
-                &d,
-                page,
-                disp_rect,
-                true,
-                &AnnotStyle::ink((0.09, 0.34, 0.96), 1.8),
-                &contents,
-                &title,
-            ),
-            _ => continue,
+
+        let next = if let Some(ap_s) = ap_stream {
+            // Preserve exact user-space Rect and custom /AP Form XObject verbatim.
+            let Some(page_ref) = node.r else { continue };
+            let mut writer = crate::metadata::incremental_writer(&d);
+            let ap_ref = writer.allocate(Object::Stream(ap_s));
+            let mut adict = Dict::new();
+            adict.insert("Type".into(), Object::name("Annot"));
+            adict.insert("Subtype".into(), Object::name(subtype_tag_to_pdf(&el.tag)));
+            adict.insert("Rect".into(), Object::Array(user_rect.iter().map(|v| Object::Real(*v)).collect()));
+            if !contents.is_empty() {
+                adict.insert("Contents".into(), Object::Str(encode_text_string(&contents)));
+            }
+            if !title.is_empty() {
+                adict.insert("T".into(), Object::Str(encode_text_string(&title)));
+            }
+            adict.insert("P".into(), Object::Ref(page_ref));
+            adict.insert("F".into(), Object::Int(4));
+            let mut ap = Dict::new();
+            ap.insert("N".into(), Object::Ref(ap_ref));
+            adict.insert("AP".into(), Object::Dict(ap));
+            let aref = writer.allocate(Object::Dict(adict));
+            let mut pdict = node.dict.clone();
+            let mut arr = pdict
+                .get("Annots")
+                .map(|o| d.resolve(o))
+                .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                .unwrap_or_default();
+            arr.push(Object::Ref(aref));
+            pdict.insert("Annots".into(), Object::Array(arr));
+            writer.put(page_ref.num, Object::Dict(pdict));
+            writer.finish()
+        } else {
+            match el.tag.as_str() {
+                "text" => add_note(&d, page, (disp_rect[0], disp_rect[1]), &contents, &title),
+                "highlight" => add_mark(&d, page, Mark::Highlight, &[disp_rect], &AnnotStyle { opacity: el.attr("opacity").and_then(|s| s.parse().ok()).unwrap_or(0.4), color: el.attr("color").and_then(parse_hex_color).unwrap_or((1.0, 0.86, 0.1)), border }, &contents, &title),
+                "underline" => add_mark(&d, page, Mark::Underline, &[disp_rect], &style, &contents, &title),
+                "strikeout" => add_mark(&d, page, Mark::StrikeOut, &[disp_rect], &style, &contents, &title),
+                "squiggly" => add_mark(&d, page, Mark::Squiggly, &[disp_rect], &style, &contents, &title),
+                "stamp" => crate::annotate::add_stamp_upright(
+                    &d,
+                    page,
+                    disp_rect_stamp,
+                    if contents.is_empty() { "APPROVED" } else { &contents },
+                    el.attr("color").and_then(parse_hex_color).unwrap_or((0.09, 0.56, 0.24)),
+                    &title,
+                ),
+                "square" => add_shape(&d, page, disp_rect, false, &style, &contents, &title),
+                "circle" => add_shape(&d, page, disp_rect, true, &style, &contents, &title),
+                "freetext" => crate::annotate::add_freetext(&d, page, disp_rect, &contents, 11.0, &style, &title),
+                _ => {
+                    let Some(page_ref) = node.r else { continue };
+                    let mut writer = crate::metadata::incremental_writer(&d);
+                    let mut adict = Dict::new();
+                    adict.insert("Type".into(), Object::name("Annot"));
+                    adict.insert("Subtype".into(), Object::name(subtype_tag_to_pdf(&el.tag)));
+                    adict.insert("Rect".into(), Object::Array(user_rect.iter().map(|v| Object::Real(*v)).collect()));
+                    if !contents.is_empty() {
+                        adict.insert("Contents".into(), Object::Str(encode_text_string(&contents)));
+                    }
+                    if !title.is_empty() {
+                        adict.insert("T".into(), Object::Str(encode_text_string(&title)));
+                    }
+                    adict.insert("P".into(), Object::Ref(page_ref));
+                    adict.insert("F".into(), Object::Int(4));
+                    let aref = writer.allocate(Object::Dict(adict));
+                    let mut pdict = node.dict.clone();
+                    let mut arr = pdict
+                        .get("Annots")
+                        .map(|o| d.resolve(o))
+                        .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                        .unwrap_or_default();
+                    arr.push(Object::Ref(aref));
+                    pdict.insert("Annots".into(), Object::Array(arr));
+                    writer.put(page_ref.num, Object::Dict(pdict));
+                    writer.finish()
+                }
+            }
         };
+
         if let Ok(b) = next {
-            bytes = b;
+            bytes = apply_rich_xfdf_props(b.clone(), page, &el, rc.as_deref(), None).unwrap_or(b);
             count += 1;
         }
     }
     Ok((bytes, count))
+}
+
+/// Export all non-widget, non-redact annotations and their `/AP /N` Form XObject
+/// appearances as a standard `%FDF-1.2` Forms Data Format file.
+pub fn export_comments_fdf(doc: &Document) -> Result<Vec<u8>> {
+    let pages = collect_pages(doc)?;
+    let mut objects: Vec<(u32, Object)> = Vec::new();
+    let mut next_num = 2u32; // 1 = Root /FDF catalog
+    let mut annot_refs: Vec<Object> = Vec::new();
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        for entry in page.annots() {
+            let resolved = doc.resolve(&entry);
+            let Some(mut adict) = resolved.as_dict().cloned() else { continue };
+            let subtype = adict.get("Subtype").and_then(|o| o.as_name()).unwrap_or("");
+            if subtype == "Widget" || subtype == "Redact" {
+                continue;
+            }
+            adict.remove("P");
+            adict.insert("Page".into(), Object::Int(page_idx as i64));
+
+            if let Some(ap_raw) = adict.get("AP").cloned() {
+                if let Some(ap_dict) = doc.resolve(&ap_raw).as_dict().cloned() {
+                    let mut new_ap = Dict::new();
+                    for (state_key, val) in ap_dict {
+                        let resolved_val = doc.resolve(&val);
+                        if let Object::Stream(s) = resolved_val {
+                            let s_dict = s
+                                .dict
+                                .iter()
+                                .map(|(k, v)| (k.clone(), resolve_inline(doc, v, 0)))
+                                .collect();
+                            let s_num = next_num;
+                            next_num += 1;
+                            objects.push((s_num, Object::Stream(Stream::new(s_dict, s.raw))));
+                            new_ap.insert(state_key, Object::Ref(Ref::new(s_num, 0)));
+                        }
+                    }
+                    if !new_ap.is_empty() {
+                        adict.insert("AP".into(), Object::Dict(new_ap));
+                    } else {
+                        adict.remove("AP");
+                    }
+                }
+            } else {
+                // Keep all non-AP entries resolved inline so FDF is standalone.
+                adict = adict
+                    .iter()
+                    .map(|(k, v)| (k.clone(), resolve_inline(doc, v, 0)))
+                    .collect();
+            }
+
+            let anum = next_num;
+            next_num += 1;
+            objects.push((anum, Object::Dict(adict)));
+            annot_refs.push(Object::Ref(Ref::new(anum, 0)));
+        }
+    }
+
+    let root = Object::dict([(
+        "FDF",
+        Object::dict([("Annots", Object::Array(annot_refs))]),
+    )]);
+    let mut out = b"%FDF-1.2\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    out.extend_from_slice(b"1 0 obj\n");
+    acroforge_cos::write_object(&root, &mut out);
+    out.extend_from_slice(b"\nendobj\n");
+    for (num, obj) in objects {
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        acroforge_cos::write_object(&obj, &mut out);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    out.extend_from_slice(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    Ok(out)
+}
+
+fn parse_fdf_objects(data: &[u8]) -> Result<(HashMap<u32, Object>, Option<u32>)> {
+    if data.len() > MAX_FDF_BYTES {
+        return Err(Error::Unsupported("FDF file exceeds maximum allowed size".into()));
+    }
+    if !data.windows(5).take(64).any(|w| w == b"%FDF-") {
+        return Err(Error::Unsupported("invalid FDF header (expected %FDF-)".into()));
+    }
+    let mut objects = HashMap::new();
+    let mut root = None;
+    let mut pos = 0usize;
+    let n = data.len();
+
+    while pos < n && objects.len() < MAX_FDF_OBJECTS {
+        let mut lex = acroforge_cos::Lexer::at(data, pos);
+        lex.skip_whitespace();
+        let tok_start = {
+            let mut probe = data[pos..].iter();
+            let mut adv = 0usize;
+            while let Some(&b) = probe.next() {
+                if is_pdf_ws(b) {
+                    adv += 1;
+                } else if b == b'%' {
+                    adv += 1;
+                    while let Some(&c) = probe.next() {
+                        adv += 1;
+                        if c == b'\n' || c == b'\r' {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            pos + adv
+        };
+        if tok_start >= n {
+            break;
+        }
+        let Ok(t1) = lex.next_token() else { break };
+        if let acroforge_cos::Token::Keyword(ref kw) = t1 {
+            if kw == "trailer" {
+                if let Ok(Object::Dict(td)) = lex.parse_object() {
+                    if let Some(Object::Ref(r)) = td.get("Root") {
+                        root = Some(r.num);
+                    }
+                }
+                break;
+            }
+            pos = tok_start + kw.len().max(1);
+            continue;
+        }
+        if let acroforge_cos::Token::Int(num) = t1 {
+            let t2 = lex.next_token().ok();
+            let t3 = lex.next_token().ok();
+            if matches!(t2, Some(acroforge_cos::Token::Int(_)))
+                && matches!(t3, Some(acroforge_cos::Token::Keyword(ref k)) if k == "obj")
+                && num >= 0
+            {
+                if let Ok(obj) = lex.parse_object() {
+                    objects.insert(num as u32, obj);
+                }
+                if let Some(end_rel) = data[tok_start..].windows(6).position(|w| w == b"endobj") {
+                    pos = tok_start + end_rel + 6;
+                    continue;
+                }
+            }
+        }
+        pos = tok_start + 1;
+    }
+    Ok((objects, root))
+}
+
+fn copy_fdf_object(
+    objs: &HashMap<u32, Object>,
+    writer: &mut acroforge_cos::IncrementalWriter<'_>,
+    obj: &Object,
+    mapped: &mut HashMap<u32, Ref>,
+    depth: usize,
+) -> Object {
+    if depth >= 12 {
+        return Object::Null;
+    }
+    match obj {
+        Object::Ref(r) => {
+            if let Some(&new_r) = mapped.get(&r.num) {
+                return Object::Ref(new_r);
+            }
+            let Some(src) = objs.get(&r.num) else {
+                return Object::Null;
+            };
+            let placeholder = writer.allocate(Object::Null);
+            mapped.insert(r.num, placeholder);
+            let copied = copy_fdf_object(objs, writer, src, mapped, depth + 1);
+            writer.put(placeholder.num, copied);
+            Object::Ref(placeholder)
+        }
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|i| copy_fdf_object(objs, writer, i, mapped, depth + 1))
+                .collect(),
+        ),
+        Object::Dict(d) => Object::Dict(
+            d.iter()
+                .map(|(k, v)| (k.clone(), copy_fdf_object(objs, writer, v, mapped, depth + 1)))
+                .collect(),
+        ),
+        Object::Stream(s) => {
+            let d = s
+                .dict
+                .iter()
+                .map(|(k, v)| (k.clone(), copy_fdf_object(objs, writer, v, mapped, depth + 1)))
+                .collect();
+            Object::Stream(Stream::new(d, s.raw.clone()))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Import annotations (including `/AP` appearance streams and rich properties)
+/// from a `%FDF-1.2` Forms Data Format byte buffer into `doc`.
+pub fn import_comments_fdf(doc: &Document, fdf_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let (objs, root_num) = parse_fdf_objects(fdf_bytes)?;
+    let root_obj = root_num
+        .and_then(|n| objs.get(&n))
+        .or_else(|| objs.get(&1))
+        .ok_or_else(|| Error::Unsupported("FDF file is missing /Root catalog".into()))?;
+    let fdf_dict = root_obj
+        .as_dict()
+        .and_then(|d| d.get("FDF"))
+        .and_then(|o| match o {
+            Object::Ref(r) => objs.get(&r.num),
+            other => Some(other),
+        })
+        .and_then(|o| o.as_dict())
+        .ok_or_else(|| Error::Unsupported("FDF file is missing /FDF dictionary".into()))?;
+    let Some(annots_arr) = fdf_dict
+        .get("Annots")
+        .and_then(|o| match o {
+            Object::Ref(r) => objs.get(&r.num),
+            other => Some(other),
+        })
+        .and_then(|o| o.as_array())
+    else {
+        return Ok((doc.raw_bytes().to_vec(), 0));
+    };
+
+    let pages = collect_pages(doc)?;
+    let mut writer = crate::metadata::incremental_writer(doc);
+    let mut mapped: HashMap<u32, Ref> = HashMap::new();
+    let mut page_annots: HashMap<usize, Vec<Object>> = HashMap::new();
+    let mut count = 0usize;
+
+    for entry in annots_arr.iter().take(MAX_XFDF_ANNOTS) {
+        let src = match entry {
+            Object::Ref(r) => objs.get(&r.num),
+            other => Some(other),
+        };
+        let Some(mut adict) = src.and_then(|o| o.as_dict().cloned()) else {
+            continue;
+        };
+        let page_idx = adict
+            .remove("Page")
+            .and_then(|o| o.as_i64())
+            .filter(|&p| p >= 0)
+            .unwrap_or(0) as usize;
+        let Some(page_node) = pages.get(page_idx) else {
+            continue;
+        };
+        let Some(page_ref) = page_node.r else { continue };
+        adict.insert("P".into(), Object::Ref(page_ref));
+        adict
+            .entry("Type".into())
+            .or_insert_with(|| Object::name("Annot"));
+
+        let copied_dict = copy_fdf_object(&objs, &mut writer, &Object::Dict(adict), &mut mapped, 0);
+        let new_ref = writer.allocate(copied_dict);
+        let list = page_annots.entry(page_idx).or_insert_with(|| {
+            page_node
+                .dict
+                .get("Annots")
+                .map(|o| doc.resolve(o))
+                .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                .unwrap_or_default()
+        });
+        list.push(Object::Ref(new_ref));
+        count += 1;
+    }
+
+    if count == 0 {
+        return Ok((doc.raw_bytes().to_vec(), 0));
+    }
+
+    for (page_idx, list) in page_annots {
+        let page_node = &pages[page_idx];
+        if let Some(page_ref) = page_node.r {
+            let mut pdict = page_node.dict.clone();
+            pdict.insert("Annots".into(), Object::Array(list));
+            writer.put_ref(page_ref, Object::Dict(pdict));
+        }
+    }
+
+    Ok((writer.finish()?, count))
 }
 
 /// Remove an embedded file attachment by filename.
@@ -2145,5 +2810,50 @@ mod tests {
         let insp = inspect_raw(&doc);
         assert_eq!(insp.page_count, 1);
         assert!(insp.object_count >= 4);
+    }
+
+    #[test]
+    fn rich_xfdf_and_fdf_round_trip_properties_and_appearances() {
+        let base = Document::from_bytes(crate::blank_document()).unwrap();
+        let stamped = crate::annotate::add_stamp_upright(
+            &base,
+            0,
+            [72.0, 120.0, 220.0, 160.0],
+            "Confidential",
+            (0.8, 0.1, 0.1),
+            "SecTeam",
+        )
+        .unwrap();
+        let d_stamp = Document::from_bytes(stamped).unwrap();
+
+        // Rich XFDF 3.0 round-trip with appearance stream
+        let xfdf = export_comments_xfdf_rich(&d_stamp).unwrap();
+        assert!(xfdf.contains("color=\"#CC1A1A\""), "xfdf: {xfdf}");
+        assert!(xfdf.contains("<appearance encoding=\"acroforge-ap-v1\""), "xfdf: {xfdf}");
+        let (from_xfdf, n_xfdf) = import_comments_xfdf(&base, &xfdf).unwrap();
+        assert_eq!(n_xfdf, 1);
+        let d_xfdf = Document::from_bytes(from_xfdf).unwrap();
+        let p_x = &collect_pages(&d_xfdf).unwrap()[0];
+        let a_x = d_xfdf.resolve(&p_x.annots()[0]);
+        assert!(a_x.as_dict().unwrap().contains_key("AP"), "XFDF appearance lost");
+
+        // FDF round-trip with appearance stream
+        let fdf = export_comments_fdf(&d_stamp).unwrap();
+        assert!(fdf.starts_with(b"%FDF-1.2"));
+        let (from_fdf, n_fdf) = import_comments_fdf(&base, &fdf).unwrap();
+        assert_eq!(n_fdf, 1);
+        let d_fdf = Document::from_bytes(from_fdf).unwrap();
+        let p_f = &collect_pages(&d_fdf).unwrap()[0];
+        let a_f = d_fdf.resolve(&p_f.annots()[0]);
+        assert!(a_f.as_dict().unwrap().contains_key("AP"), "FDF appearance lost");
+        assert_eq!(
+            a_f.as_dict()
+                .and_then(|d| d.get("T"))
+                .and_then(|o| o.as_str_bytes())
+                .map(decode_text_string)
+                .as_deref(),
+            Some("SecTeam")
+        );
+        assert!(import_comments_fdf(&base, b"not an fdf").is_err());
     }
 }

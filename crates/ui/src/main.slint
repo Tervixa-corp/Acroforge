@@ -281,9 +281,11 @@ export component MainWindow inherits Window {
     in-out property <bool> show-password-modal: false;
     in-out property <bool> show-print-modal: false;
     in-out property <bool> show-shortcuts-modal: false;
+    in-out property <bool> show-impose-modal: false;
+    in-out property <bool> show-pipeline-modal: false;
     in-out property <bool> fullscreen-mode: false;
     property <bool> prev-full-screen: false;
-    property <bool> any-modal-open: root.show-palette || root.show-create-modal || root.show-password-modal || root.show-prefs || root.show-about || root.show-print-modal || root.show-shortcuts-modal;
+    property <bool> any-modal-open: root.show-palette || root.show-create-modal || root.show-password-modal || root.show-prefs || root.show-about || root.show-print-modal || root.show-shortcuts-modal || root.show-impose-modal || root.show-pipeline-modal;
 
     changed any-modal-open => {
         if !root.any-modal-open {
@@ -368,6 +370,56 @@ export component MainWindow inherits Window {
     in-out property <string> create-pages: "1";
     in-out property <string> create-title: "Untitled Document";
     in-out property <string> pwd-input: "";
+
+    // Phase 2 tool properties (#56/#57)
+    in-out property <string> repair-log-text: "";
+    in-out property <bool> repair-force: false;
+    in-out property <int> impose-mode-idx: 0; // 0=N-Up, 1=Booklet, 2=Poster/Tile
+    in-out property <int> impose-nup-idx: 1; // 0=2-up, 1=4-up, 2=9-up, 3=16-up
+    in-out property <string> impose-margin: "18";
+    in-out property <string> impose-gutter: "12";
+    in-out property <bool> impose-border: true;
+    in-out property <bool> impose-landscape: false;
+    in-out property <string> impose-tile-rows: "2";
+    in-out property <string> impose-tile-cols: "2";
+    in-out property <string> impose-overlap: "18";
+    in-out property <bool> impose-cut-marks: true;
+    in-out property <bool> pii-credit-card: true;
+    in-out property <bool> pii-iban: true;
+    in-out property <bool> pii-ssn: true;
+    in-out property <bool> pii-email: true;
+    in-out property <bool> pii-phone: true;
+    in-out property <bool> pii-ipv4: false;
+    in-out property <string> pii-custom-pattern: "";
+    in-out property <bool> san-js: true;
+    in-out property <bool> san-actions: true;
+    in-out property <bool> san-links: false;
+    in-out property <bool> san-attachments: true;
+    in-out property <bool> san-metadata: true;
+    in-out property <bool> san-annots: false;
+    in-out property <bool> san-hidden-layers: true;
+    in-out property <bool> scan-deskew: true;
+    in-out property <bool> scan-despeckle: true;
+    in-out property <bool> scan-bg-whiten: true;
+    in-out property <bool> scan-shadow-remove: true;
+    in-out property <string> scan-clean-summary: "";
+    in-out property <string> form-detect-summary: "";
+    in-out property <bool> pipe-repair: false;
+    in-out property <bool> pipe-scan-clean: false;
+    in-out property <bool> pipe-watermark: false;
+    in-out property <bool> pipe-header-footer: false;
+    in-out property <bool> pipe-bates: false;
+    in-out property <bool> pipe-redact-pii: false;
+    in-out property <bool> pipe-sanitize: false;
+    in-out property <bool> pipe-detect-forms: false;
+    in-out property <bool> pipe-nup: false;
+    in-out property <bool> pipe-booklet: false;
+    in-out property <bool> pipe-optimize: true;
+    in-out property <bool> pipe-pdfa: false;
+    in-out property <bool> pipe-protect: false;
+    in-out property <bool> pipe-dry-run: true;
+    in-out property <string> pipe-summary: "";
+    in-out property <string> pdfa-summary: "";
 
     // Properties tab metadata
     in-out property <string> meta-title: "";
@@ -479,6 +531,21 @@ export component MainWindow inherits Window {
     callback run-compare();
     callback run-optimize();
 
+    // Phase 2 tool callbacks (#56/#57)
+    callback run-repair();
+    callback run-impose();
+    callback run-pii-redact();
+    callback run-sanitize();
+    callback run-scan-clean();
+    callback run-detect-forms();
+    callback run-pipeline-current();
+    callback run-pipeline-folder();
+    callback run-pipeline-json();
+    callback export-comments-fdf();
+    callback import-comments-fdf();
+    callback run-pdfa-check();
+    callback run-pdfa-convert();
+
     // Canvas pointer interaction (normalized 0..1 inside the displayed page image)
     callback canvas-pointer-down(int, float, float);
     callback canvas-pointer-move(int, float, float);
@@ -494,6 +561,8 @@ export component MainWindow inherits Window {
             if event.text == Key.Escape {
                 if root.fullscreen-mode { root.fullscreen-mode = false; return accept; }
                 if root.show-password-modal { root.show-password-modal = false; return accept; }
+                if root.show-impose-modal { root.show-impose-modal = false; return accept; }
+                if root.show-pipeline-modal { root.show-pipeline-modal = false; return accept; }
                 if root.show-print-modal { root.show-print-modal = false; return accept; }
                 if root.show-shortcuts-modal { root.show-shortcuts-modal = false; return accept; }
                 if root.show-palette { root.show-palette = false; return accept; }
@@ -1009,6 +1078,17 @@ export component MainWindow inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
+                    }
+                    if root.repair-log-text != "": PrimaryBtn {
+                        btn-height: 24px;
+                        pad-h: 10px;
+                        ghost: true;
+                        label: "Repair Log";
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            root.left-panel-open = true;
+                            root.active-tool-panel = "optimize";
+                        }
                     }
                     IconBtn {
                         btn-size: 24px;
@@ -1556,6 +1636,7 @@ export component MainWindow inherits Window {
                                         PrimaryBtn { btn-height: 34px; label: "Extract Current Page..."; ghost: true; clicked => { root.extract-page-at(root.current-page); } }
                                         PrimaryBtn { btn-height: 34px; label: "Reverse All Pages"; ghost: true; clicked => { root.command("org.reverse"); } }
                                         PrimaryBtn { btn-height: 34px; label: "Combine / Merge PDFs..."; ghost: true; clicked => { root.command("create.combine"); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Print Imposition..."; ghost: true; clicked => { root.show-impose-modal = true; } }
                                         PrimaryBtn { btn-height: 34px; label: "Delete Current Page"; danger-soft: true; clicked => { root.delete-page-at(root.current-page); } }
                                     }
                                     AfSubCard {
@@ -1590,8 +1671,17 @@ export component MainWindow inherits Window {
                                         AfInput { input-height: 34px; text <=> root.stamp-label; }
                                         Text { text: "Link URL"; font-size: 11.5px; color: Theme.text-secondary; }
                                         AfInput { input-height: 34px; mono: true; font-sz: 11.5px; text <=> root.link-url; }
-                                        PrimaryBtn { btn-height: 34px; label: "Export Comments (XFDF)..."; ghost: true; clicked => { root.export-comments-xfdf(); } }
-                                        PrimaryBtn { btn-height: 34px; label: "Import Comments (XFDF)..."; ghost: true; clicked => { root.import-comments-xfdf(); } }
+                                        SectionLabel { text: "IMPORT & EXPORT"; }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Export XFDF"; ghost: true; clicked => { root.export-comments-xfdf(); } }
+                                            PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Import XFDF"; ghost: true; clicked => { root.import-comments-xfdf(); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Export FDF"; ghost: true; clicked => { root.export-comments-fdf(); } }
+                                            PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Import FDF"; ghost: true; clicked => { root.import-comments-fdf(); } }
+                                        }
                                     }
                                 }
 
@@ -1609,6 +1699,17 @@ export component MainWindow inherits Window {
                                         AfInput { input-height: 34px; placeholder-text: "Dropdown options (comma sep)"; text <=> root.combo-options; }
                                         PrimaryBtn { btn-height: 32px; label: "Add Dropdown (drag page)"; ghost: root.active-tool != "field-combo"; clicked => { root.set-tool("field-combo"); } }
                                         PrimaryBtn { btn-height: 32px; label: "Add Signature Box (drag)"; ghost: root.active-tool != "field-sig"; clicked => { root.set-tool("field-sig"); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Identify Forms (Auto-Detect)"; clicked => { root.run-detect-forms(); } }
+                                        if root.form-detect-summary != "": Rectangle {
+                                            border-radius: Theme.radius-md;
+                                            background: Theme.accent-soft;
+                                            border-width: 1px;
+                                            border-color: Theme.accent-focus.with-alpha(0.35);
+                                            VerticalLayout {
+                                                padding: 8px;
+                                                Text { text: root.form-detect-summary; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.accent-text; wrap: word-wrap; }
+                                            }
+                                        }
                                         PrimaryBtn { btn-height: 32px; label: "Reset Form Values"; ghost: true; clicked => { root.reset-form(); } }
                                         PrimaryBtn { btn-height: 34px; label: "Flatten Form Permanently"; danger: true; clicked => { root.flatten-form(); } }
                                         HorizontalLayout {
@@ -1657,6 +1758,39 @@ export component MainWindow inherits Window {
                                         PrimaryBtn { btn-height: 34px; label: "Search & Redact Term"; danger-soft: true; clicked => { root.run-search-redact(); } }
                                         PrimaryBtn { btn-height: 34px; label: "Apply Pending Redactions"; danger: true; clicked => { root.apply-redactions(); } }
                                     }
+
+                                    AfSubCard {
+                                        SectionLabel { text: "PII AUTO-REDACTION"; }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            AfCheckBox { horizontal-stretch: 1; text: "Card (Luhn)"; checked <=> root.pii-credit-card; }
+                                            AfCheckBox { horizontal-stretch: 1; text: "IBAN (97)"; checked <=> root.pii-iban; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            AfCheckBox { horizontal-stretch: 1; text: "SSN"; checked <=> root.pii-ssn; }
+                                            AfCheckBox { horizontal-stretch: 1; text: "Email"; checked <=> root.pii-email; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            AfCheckBox { horizontal-stretch: 1; text: "Phone"; checked <=> root.pii-phone; }
+                                            AfCheckBox { horizontal-stretch: 1; text: "IPv4"; checked <=> root.pii-ipv4; }
+                                        }
+                                        AfInput { input-height: 32px; mono: true; font-sz: 11px; placeholder-text: "Custom pattern (optional)..."; text <=> root.pii-custom-pattern; }
+                                        PrimaryBtn { btn-height: 34px; label: "Scan & Redact PII"; danger-soft: true; clicked => { root.run-pii-redact(); } }
+                                    }
+
+                                    AfSubCard {
+                                        SectionLabel { text: "SANITIZE DOCUMENT"; }
+                                        AfCheckBox { text: "Strip JavaScript / JS"; checked <=> root.san-js; }
+                                        AfCheckBox { text: "Strip OpenAction / AA"; checked <=> root.san-actions; }
+                                        AfCheckBox { text: "Strip URI Links"; checked <=> root.san-links; }
+                                        AfCheckBox { text: "Strip Embedded Files"; checked <=> root.san-attachments; }
+                                        AfCheckBox { text: "Scrub Info & XMP Metadata"; checked <=> root.san-metadata; }
+                                        AfCheckBox { text: "Strip Annotations"; checked <=> root.san-annots; }
+                                        AfCheckBox { text: "Remove Hidden Layers"; checked <=> root.san-hidden-layers; }
+                                        PrimaryBtn { btn-height: 34px; label: "Sanitize PDF Now"; danger: true; clicked => { root.run-sanitize(); } }
+                                    }
                                 }
 
                                 // -------- EXPORT PDF PANEL --------
@@ -1677,6 +1811,8 @@ export component MainWindow inherits Window {
                                     AfSubCard {
                                         SectionLabel { text: "DOCUMENTS & DATA"; }
                                         PrimaryBtn { btn-height: 34px; label: "Microsoft Word (.docx)..."; clicked => { root.export-as("docx"); } }
+                                        PrimaryBtn { btn-height: 32px; label: "Microsoft Excel (.xlsx)..."; ghost: true; clicked => { root.export-as("xlsx"); } }
+                                        PrimaryBtn { btn-height: 32px; label: "PowerPoint Deck (.pptx)..."; ghost: true; clicked => { root.export-as("pptx"); } }
                                         PrimaryBtn { btn-height: 32px; label: "Rich Text (.rtf)..."; ghost: true; clicked => { root.export-as("rtf"); } }
                                         PrimaryBtn { btn-height: 32px; label: "HTML Web Page (.html)..."; ghost: true; clicked => { root.export-as("html"); } }
                                         PrimaryBtn { btn-height: 32px; label: "Markdown (.md)..."; ghost: true; clicked => { root.export-as("md"); } }
@@ -1695,6 +1831,24 @@ export component MainWindow inherits Window {
                                         PrimaryBtn { btn-height: 34px; label: "Run Local OCR (Tesseract)..."; ghost: true; clicked => { root.run-ocr(); } }
                                     }
                                     AfSubCard {
+                                        SectionLabel { text: "SCAN CLEANUP (PRE-OCR)"; }
+                                        AfCheckBox { text: "Deskew rotated scans"; checked <=> root.scan-deskew; }
+                                        AfCheckBox { text: "Despeckle noise"; checked <=> root.scan-despeckle; }
+                                        AfCheckBox { text: "Adaptive background whiten"; checked <=> root.scan-bg-whiten; }
+                                        AfCheckBox { text: "Remove edge shadows"; checked <=> root.scan-shadow-remove; }
+                                        PrimaryBtn { btn-height: 34px; label: "Clean Scanned Pages"; clicked => { root.run-scan-clean(); } }
+                                    }
+                                    if root.scan-clean-summary != "": Rectangle {
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.success-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.success.with-alpha(0.35);
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            Text { text: root.scan-clean-summary; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.success-text; wrap: word-wrap; }
+                                        }
+                                    }
+                                    AfSubCard {
                                         SectionLabel { text: "AUTO-TAG REMEDIATION"; }
                                         AfInput { input-height: 34px; placeholder-text: "Language (e.g. en-US)"; mono: true; text <=> root.a11y-lang; }
                                         AfInput { input-height: 34px; placeholder-text: "Document Title"; text <=> root.a11y-title; }
@@ -1703,14 +1857,34 @@ export component MainWindow inherits Window {
                                 }
 
                                 // -------- PRINT PRODUCTION PANEL --------
-                                if root.active-tool-panel == "print": AfSubCard {
-                                    PrimaryBtn { btn-height: 34px; label: "Run Preflight Check"; clicked => { root.run-preflight(); } }
-                                    PrimaryBtn { btn-height: 34px; label: "Add Printer Marks + Bleed"; ghost: true; clicked => { root.apply-printer-marks(); } }
-                                    PrimaryBtn { btn-height: 34px; label: "Convert PDF to Grayscale"; ghost: true; clicked => { root.apply-grayscale(); } }
-                                    Text { text: "Minimum line width (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
-                                    AfInput { input-height: 34px; mono: true; text <=> root.hairline-min; }
-                                    PrimaryBtn { btn-height: 34px; label: "Fix Hairline Strokes"; ghost: true; clicked => { root.apply-hairline-fix(); } }
-                                    PrimaryBtn { btn-height: 34px; label: root.output-preview-gray ? "Exit Grayscale Preview" : "Grayscale Output Preview"; ghost: true; clicked => { root.toggle-output-preview(); } }
+                                if root.active-tool-panel == "print": VerticalLayout {
+                                    spacing: 10px;
+                                    AfSubCard {
+                                        SectionLabel { text: "PREPRESS & IMPOSITION"; }
+                                        PrimaryBtn { btn-height: 34px; label: "Run Preflight Check"; clicked => { root.run-preflight(); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Imposition (N-Up / Booklet)..."; ghost: true; clicked => { root.show-impose-modal = true; } }
+                                        PrimaryBtn { btn-height: 34px; label: "Add Printer Marks + Bleed"; ghost: true; clicked => { root.apply-printer-marks(); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Convert PDF to Grayscale"; ghost: true; clicked => { root.apply-grayscale(); } }
+                                        Text { text: "Minimum line width (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                                        AfInput { input-height: 34px; mono: true; text <=> root.hairline-min; }
+                                        PrimaryBtn { btn-height: 34px; label: "Fix Hairline Strokes"; ghost: true; clicked => { root.apply-hairline-fix(); } }
+                                        PrimaryBtn { btn-height: 34px; label: root.output-preview-gray ? "Exit Grayscale Preview" : "Grayscale Output Preview"; ghost: true; clicked => { root.toggle-output-preview(); } }
+                                    }
+                                    AfSubCard {
+                                        SectionLabel { text: "PDF/A-2B & PDF/X ARCHIVE"; }
+                                        PrimaryBtn { btn-height: 34px; label: "Validate PDF/A-2b / PDF/X"; ghost: true; clicked => { root.run-pdfa-check(); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Convert to PDF/A-2b"; clicked => { root.run-pdfa-convert(); } }
+                                    }
+                                    if root.pdfa-summary != "": Rectangle {
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.surface-container-low;
+                                        border-width: 1px;
+                                        border-color: Theme.border-default;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            Text { text: root.pdfa-summary; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.text-primary; wrap: word-wrap; }
+                                        }
+                                    }
                                 }
 
                                 // -------- COMPARE FILES PANEL --------
@@ -1738,8 +1912,10 @@ export component MainWindow inherits Window {
                                 if root.active-tool-panel == "optimize": VerticalLayout {
                                     spacing: 10px;
                                     AfSubCard {
+                                        SectionLabel { text: "OPTIMIZE & AUTOMATE"; }
                                         Text { text: "Removes orphaned objects via reachability GC and Flate-compresses uncompressed streams."; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
                                         PrimaryBtn { btn-height: 34px; label: "Optimize PDF Now"; clicked => { root.run-optimize(); } }
+                                        PrimaryBtn { btn-height: 34px; label: "Batch Action Pipelines..."; ghost: true; clicked => { root.show-pipeline-modal = true; } }
                                     }
                                     if root.optimize-summary != "": Rectangle {
                                         border-radius: Theme.radius-md;
@@ -1749,6 +1925,24 @@ export component MainWindow inherits Window {
                                         VerticalLayout {
                                             padding: 12px;
                                             Text { text: root.optimize-summary; font-family: Theme.font-mono; font-size: 11.5px; color: Theme.success-text; wrap: word-wrap; }
+                                        }
+                                    }
+                                    AfSubCard {
+                                        SectionLabel { text: "REPAIR & XREF RECOVERY"; }
+                                        Text { text: "Rebuilds damaged XRef tables, handles truncated updates, and logs unreadable objects."; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
+                                        AfCheckBox { text: "Force rewrite on signed PDF"; checked <=> root.repair-force; }
+                                        PrimaryBtn { btn-height: 34px; label: "Repair & Rebuild XRef"; ghost: true; clicked => { root.run-repair(); } }
+                                    }
+                                    if root.repair-log-text != "": Rectangle {
+                                        border-radius: Theme.radius-md;
+                                        background: Theme.warning-soft;
+                                        border-width: 1px;
+                                        border-color: Theme.warning.with-alpha(0.4);
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+                                            SectionLabel { text: "REPAIR LOG"; color: Theme.warning-text; }
+                                            Text { text: root.repair-log-text; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.warning-text; wrap: word-wrap; }
                                         }
                                     }
                                 }
@@ -2535,9 +2729,10 @@ export component MainWindow inherits Window {
                                 if root.right-tab == 7: VerticalLayout {
                                     spacing: 8px;
                                     HorizontalLayout {
-                                        spacing: 6px;
-                                        PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; label: "A11y"; ghost: true; clicked => { root.run-a11y-check(); } }
-                                        PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; label: "Preflight"; ghost: true; clicked => { root.run-preflight(); } }
+                                        spacing: 5px;
+                                        PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 8px; label: "A11y"; ghost: true; clicked => { root.run-a11y-check(); } }
+                                        PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 8px; label: "Preflight"; ghost: true; clicked => { root.run-preflight(); } }
+                                        PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 8px; label: "PDF/A"; ghost: true; clicked => { root.run-pdfa-check(); } }
                                     }
                                     if root.audit-findings.length == 0: Text {
                                         text: "Run Accessibility or Preflight check to view findings.";
@@ -2740,6 +2935,9 @@ export component MainWindow inherits Window {
             MenuItemRow { label: "Accessibility Check"; clicked => { root.open-menu = ""; root.open-tool-panel("a11y"); } }
             MenuItemRow { label: "Print Production"; clicked => { root.open-menu = ""; root.open-tool-panel("print"); } }
             MenuItemRow { label: "Measure Tools"; clicked => { root.open-menu = ""; root.open-tool-panel("measure"); } }
+            MenuItemRow { separator: true; }
+            MenuItemRow { label: "Print Imposition..."; clicked => { root.open-menu = ""; root.show-impose-modal = true; } }
+            MenuItemRow { label: "Batch Action Pipelines..."; clicked => { root.open-menu = ""; root.show-pipeline-modal = true; } }
         }
     }
 
@@ -3133,6 +3331,214 @@ export component MainWindow inherits Window {
                     padding-top: 6px;
                     alignment: end;
                     PrimaryBtn { label: "Close"; clicked => { root.show-shortcuts-modal = false; } }
+                }
+            }
+        }
+    }
+
+    // Print Imposition Modal (N-Up / Booklet / Poster Tile)
+    if root.show-impose-modal: Rectangle {
+        width: 100%; height: 100%; background: Theme.scrim;
+        TouchArea { clicked => { root.show-impose-modal = false; } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 480px;
+            height: min(parent.height - 48px, impose-col.preferred-height);
+            border-radius: Theme.radius-2xl;
+            background: Theme.surface-container;
+            border-width: 1px; border-color: Theme.border-hairline;
+            drop-shadow-blur: 40px; drop-shadow-color: Theme.shadow-modal; drop-shadow-offset-y: 12px;
+            TouchArea {}
+
+            impose-col := VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+
+                Text { text: "Print Imposition"; font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: Theme.text-primary; }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "N-Up Grid"; ghost: root.impose-mode-idx != 0; clicked => { root.impose-mode-idx = 0; } }
+                    PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Booklet"; ghost: root.impose-mode-idx != 1; clicked => { root.impose-mode-idx = 1; } }
+                    PrimaryBtn { horizontal-stretch: 1; btn-height: 32px; pad-h: 10px; label: "Poster / Tile"; ghost: root.impose-mode-idx != 2; clicked => { root.impose-mode-idx = 2; } }
+                }
+
+                if root.impose-mode-idx == 0: AfSubCard {
+                    SectionLabel { text: "N-UP LAYOUT"; }
+                    VerticalLayout {
+                        spacing: 5px;
+                        Text { text: "Pages per Sheet"; font-size: 11.5px; color: Theme.text-secondary; }
+                        AfComboBox { model: ["2-up", "4-up", "9-up", "16-up"]; current-index <=> root.impose-nup-idx; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Margin (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-margin; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Gutter (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-gutter; }
+                        }
+                    }
+                    AfCheckBox { text: "Draw cell borders"; checked <=> root.impose-border; }
+                    AfCheckBox { text: "Landscape output sheet"; checked <=> root.impose-landscape; }
+                }
+
+                if root.impose-mode-idx == 1: AfSubCard {
+                    SectionLabel { text: "SADDLE-STITCH BOOKLET"; }
+                    Text { text: "Reorders pages into printer spreads and pads to a multiple of 4 with blank sheets."; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Margin (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-margin; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Gutter (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-gutter; }
+                        }
+                    }
+                    AfCheckBox { text: "Draw page borders"; checked <=> root.impose-border; }
+                    AfCheckBox { text: "Landscape output sheet"; checked <=> root.impose-landscape; }
+                }
+
+                if root.impose-mode-idx == 2: AfSubCard {
+                    SectionLabel { text: "POSTER / TILE SPLIT"; }
+                    Text { text: "Splits each page across multiple tiled sheets with optional overlap and cut marks."; font-size: 11.5px; color: Theme.text-muted; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Rows"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-tile-rows; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Columns"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-tile-cols; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Overlap (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-overlap; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Margin (pt)"; font-size: 11.5px; color: Theme.text-secondary; }
+                            AfInput { input-height: 34px; mono: true; text <=> root.impose-margin; }
+                        }
+                    }
+                    AfCheckBox { text: "Include cut marks"; checked <=> root.impose-cut-marks; }
+                }
+
+                HorizontalLayout {
+                    padding-top: 6px;
+                    alignment: end;
+                    spacing: 8px;
+                    PrimaryBtn { label: "Cancel"; ghost: true; clicked => { root.show-impose-modal = false; } }
+                    PrimaryBtn { label: "Apply Imposition"; clicked => { root.run-impose(); } }
+                }
+            }
+        }
+    }
+
+    // Batch Action Pipelines Modal (JSON Recipe / Active PDF / Folder Batch)
+    if root.show-pipeline-modal: Rectangle {
+        width: 100%; height: 100%; background: Theme.scrim;
+        TouchArea { clicked => { root.show-pipeline-modal = false; } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 520px;
+            height: min(parent.height - 48px, pipe-col.preferred-height);
+            border-radius: Theme.radius-2xl;
+            background: Theme.surface-container;
+            border-width: 1px; border-color: Theme.border-hairline;
+            drop-shadow-blur: 40px; drop-shadow-color: Theme.shadow-modal; drop-shadow-offset-y: 12px;
+            TouchArea {}
+
+            pipe-col := VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+
+                Text { text: "Batch Action Pipelines"; font-size: 20px; font-weight: 600; letter-spacing: -0.3px; color: Theme.text-primary; }
+                Text { text: "Chain automated PDF operations across the active document or an entire folder."; font-size: 12px; color: Theme.text-secondary; wrap: word-wrap; }
+
+                AfSubCard {
+                    SectionLabel { text: "PIPELINE STEPS"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "Repair XRef"; checked <=> root.pipe-repair; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Scan Cleanup"; checked <=> root.pipe-scan-clean; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "Watermark"; checked <=> root.pipe-watermark; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Header / Footer"; checked <=> root.pipe-header-footer; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "Bates Numbering"; checked <=> root.pipe-bates; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Redact PII"; checked <=> root.pipe-redact-pii; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "Sanitize PDF"; checked <=> root.pipe-sanitize; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Identify Forms"; checked <=> root.pipe-detect-forms; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "N-Up Impose"; checked <=> root.pipe-nup; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Booklet Impose"; checked <=> root.pipe-booklet; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AfCheckBox { horizontal-stretch: 1; text: "Optimize PDF"; checked <=> root.pipe-optimize; }
+                        AfCheckBox { horizontal-stretch: 1; text: "Convert PDF/A-2b"; checked <=> root.pipe-pdfa; }
+                    }
+                    AfCheckBox { text: "Encrypt / Protect PDF"; checked <=> root.pipe-protect; }
+                }
+
+                AfCheckBox { text: "Dry run (report steps without overwriting files)"; checked <=> root.pipe-dry-run; }
+
+                if root.pipe-summary != "": Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.surface-container-low;
+                    border-width: 1px;
+                    border-color: Theme.border-default;
+                    VerticalLayout {
+                        padding: 10px;
+                        Text { text: root.pipe-summary; font-family: Theme.font-mono; font-size: 10.5px; color: Theme.text-primary; wrap: word-wrap; }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-top: 4px;
+                    spacing: 8px;
+                    PrimaryBtn { btn-height: 34px; pad-h: 12px; label: "Load JSON..."; ghost: true; clicked => { root.run-pipeline-json(); } }
+                    PrimaryBtn { btn-height: 34px; pad-h: 12px; label: "Batch Folder..."; ghost: true; clicked => { root.run-pipeline-folder(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    PrimaryBtn { btn-height: 34px; pad-h: 12px; label: "Close"; ghost: true; clicked => { root.show-pipeline-modal = false; } }
+                    PrimaryBtn { btn-height: 34px; pad-h: 14px; label: "Run Active"; clicked => { root.run-pipeline-current(); } }
                 }
             }
         }

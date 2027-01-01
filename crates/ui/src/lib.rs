@@ -12,26 +12,32 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use acroforge_cos::Document;
+use acroforge_cos::{repair_pdf_with_options, Document, RepairOptions};
 use acroforge_doc::{
     accessibility_check, add_attachment, add_stamp, apply_redactions, auto_tag_document,
-    blank_pdf, bookmarks, compare_documents, compare_report_html, convert_to_grayscale,
-    create_checkbox, create_combo_box, create_from_images, create_from_text,
-    create_signature_field, create_text_field, delete_attachment, document_csv, document_docx,
-    document_markdown, document_rtf, document_xml, export, export_comments_xfdf, export_form_csv,
-    export_form_xfdf, export_page_svg, export_tiff, extract_attachment, forms, hairline_fix,
-    import_comments_xfdf, import_form_xfdf, inspect_raw, list_attachments, list_fonts,
-    list_images, list_layers, mark_redaction, measure_distance, metadata, ocr_image_to_pdf,
-    optimize_pdf, output_preview_grayscale, preflight_check, prepare_print_pdf, protect,
-    remove_protection, replace_text_in_pdf, reset_form, search_and_redact, set_page_labels,
-    sign_document_ed25519, verify_signatures, AnnotStyle, Bookmark, ExportFormat, LabelStyle, Mark,
-    MeasureUnit, PageSize, Session, Severity, SignatureStatus,
+    blank_pdf, bookmarks, clean_scanned_pdf, compare_documents, compare_report_html,
+    convert_to_grayscale, convert_to_pdfa2b, create_checkbox, create_combo_box,
+    create_from_images, create_from_text, create_signature_field, create_text_field,
+    delete_attachment, document_csv, document_docx, document_markdown, document_pptx,
+    document_rtf, document_xlsx, document_xml, export, export_comments_fdf, export_comments_xfdf,
+    export_form_csv, export_form_xfdf, export_page_svg, export_tiff, extract_attachment, forms,
+    hairline_fix, identify_and_create_forms, import_comments_fdf, import_comments_xfdf,
+    import_form_xfdf, inspect_raw, list_attachments, list_fonts, list_images, list_layers,
+    mark_redaction, measure_distance, metadata, ocr_image_to_pdf, optimize_pdf,
+    output_preview_grayscale, preflight_check, prepare_print_pdf, protect, redact_pii,
+    remove_protection, replace_text_in_pdf, reset_form, run_pipeline_bytes,
+    run_pipeline_directory, sanitize_pdf, search_and_redact, set_page_labels,
+    sign_document_ed25519, validate_pdfa2b, validate_pdfx1a, validate_pdfx4, verify_signatures,
+    AnnotStyle, AuditFinding, Bookmark, ExportFormat, FormDetectOptions, LabelStyle, Mark,
+    MeasureUnit, PageSize, PiiPreset, PipelineRecipe, PipelineStep, SanitizeOptions,
+    ScanCleanOptions, Session, Severity, SignatureStatus,
 };
 use acroforge_ops::{
     add_background, add_bates_numbering, add_header_footer, add_printer_marks, add_watermark,
-    crop_page, delete_pages, duplicate_page, extract_pages, insert_blank_page, merge, move_page,
-    overlay_text, reverse_pages, rotate_pages, split_every, BatesOptions, HeaderFooterOptions,
-    PrinterMarksOptions, WatermarkOptions,
+    booklet_pdf, crop_page, delete_pages, duplicate_page, extract_pages, insert_blank_page, merge,
+    move_page, n_up_pdf, overlay_text, poster_split_pdf, reverse_pages, rotate_pages,
+    split_every, BatesOptions, BookletOptions, HeaderFooterOptions, NUpOptions, PosterOptions,
+    PrinterMarksOptions, SheetOrientation, WatermarkOptions,
 };
 use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
@@ -115,6 +121,10 @@ struct OpenDoc {
     compare_html: String,
     compare_summary: String,
     optimize_summary: String,
+    repair_log_text: String,
+    scan_clean_summary: String,
+    form_detect_summary: String,
+    pdfa_summary: String,
 }
 
 impl OpenDoc {
@@ -207,6 +217,13 @@ const ALL_COMMANDS: &[CmdDef] = &[
     CmdDef { id: "panel.compare", title: "Compare Two PDF Files", category: "Tools", shortcut: "" },
     CmdDef { id: "panel.optimize", title: "Optimize / Compress PDF", category: "Tools", shortcut: "" },
     CmdDef { id: "panel.measure", title: "Open Measurement Tool", category: "Tools", shortcut: "" },
+    CmdDef { id: "tool.impose", title: "Print Imposition (N-Up / Booklet / Poster)...", category: "Print", shortcut: "" },
+    CmdDef { id: "tool.pipeline", title: "Batch Action Pipeline / Macros...", category: "Tools", shortcut: "" },
+    CmdDef { id: "tool.repair", title: "Repair PDF / Rebuild XRef", category: "Tools", shortcut: "" },
+    CmdDef { id: "tool.scan_clean", title: "Scan Cleanup (Deskew / Despeckle)", category: "Tools", shortcut: "" },
+    CmdDef { id: "tool.detect_forms", title: "Identify Forms (Auto-Detect Fields)", category: "Forms", shortcut: "" },
+    CmdDef { id: "tool.pii_redact", title: "PII Auto-Redaction & Sanitize", category: "Protect", shortcut: "" },
+    CmdDef { id: "tool.pdfa", title: "PDF/A-2b & PDF/X Archive", category: "Print", shortcut: "" },
     CmdDef { id: "org.reverse", title: "Reverse All Page Order", category: "Organize", shortcut: "" },
     CmdDef { id: "app.prefs", title: "Preferences...", category: "App", shortcut: "" },
     CmdDef { id: "app.about", title: "About AcroForge", category: "App", shortcut: "" },
@@ -274,6 +291,10 @@ impl Controller {
             compare_html: String::new(),
             compare_summary: String::new(),
             optimize_summary: String::new(),
+            repair_log_text: String::new(),
+            scan_clean_summary: String::new(),
+            form_detect_summary: String::new(),
+            pdfa_summary: String::new(),
         });
         self.active_idx = Some(self.docs.len() - 1);
     }
@@ -675,6 +696,10 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
         win.set_visible_pages(ModelRc::new(VecModel::from(Vec::<PageRenderItem>::new())));
         win.set_thumbnails(ModelRc::new(VecModel::from(Vec::<ThumbItem>::new())));
         win.set_hit_boxes(ModelRc::new(VecModel::from(Vec::<SearchHitBox>::new())));
+        win.set_repair_log_text("".into());
+        win.set_scan_clean_summary("".into());
+        win.set_form_detect_summary("".into());
+        win.set_pdfa_summary("".into());
         return;
     };
 
@@ -779,6 +804,17 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
                     .into(),
             );
         }
+    } else if !s.document().repair_log().is_empty() || !s.document().unreadable_objects().is_empty() {
+        let count = s.document().repair_log().len();
+        let bad = s.document().unreadable_objects().len();
+        win.set_banner_kind("warn".into());
+        win.set_banner_text(
+            format!(
+                "PDF loaded with {count} repair note(s){}. Open Repair Log to inspect.",
+                if bad > 0 { format!(" ({bad} unreadable obj)") } else { String::new() }
+            )
+            .into(),
+        );
     } else {
         win.set_banner_kind("info".into());
         win.set_banner_text("".into());
@@ -1196,9 +1232,23 @@ fn sync_ui(win: &MainWindow, ctrl: &Controller) {
     };
     win.set_hit_boxes(ModelRc::new(VecModel::from(hit_boxes)));
 
-    // Compare diff & optimize summary
+    // Compare diff, optimize summary & Phase 2 tool readouts
     win.set_compare_summary(doc.compare_summary.clone().into());
     win.set_optimize_summary(doc.optimize_summary.clone().into());
+    let repair_text = if !doc.repair_log_text.is_empty() {
+        doc.repair_log_text.clone()
+    } else {
+        let mut lines = s.document().repair_log().to_vec();
+        let bad = s.document().unreadable_objects();
+        if !bad.is_empty() {
+            lines.push(format!("Unreadable objects: {:?}", bad));
+        }
+        lines.join("\n")
+    };
+    win.set_repair_log_text(repair_text.into());
+    win.set_scan_clean_summary(doc.scan_clean_summary.clone().into());
+    win.set_form_detect_summary(doc.form_detect_summary.clone().into());
+    win.set_pdfa_summary(doc.pdfa_summary.clone().into());
     if let Some(ref diff) = doc.compare_diff {
         win.set_compare_diff_img(pixmap_to_slint_image(diff));
         win.set_has_compare_diff(true);
@@ -1715,6 +1765,28 @@ fn dispatch_command(win: &MainWindow, ctrl: &Rc<RefCell<Controller>>, cmd: &str)
         }
         "app.prefs" => win.set_show_prefs(true),
         "app.about" => win.set_show_about(true),
+        "tool.impose" => win.set_show_impose_modal(true),
+        "tool.pipeline" => win.set_show_pipeline_modal(true),
+        "tool.repair" => {
+            win.set_left_panel_open(true);
+            win.set_active_tool_panel("optimize".into());
+        }
+        "tool.scan_clean" => {
+            win.set_left_panel_open(true);
+            win.set_active_tool_panel("a11y".into());
+        }
+        "tool.detect_forms" => {
+            win.set_left_panel_open(true);
+            win.set_active_tool_panel("forms".into());
+        }
+        "tool.pii_redact" => {
+            win.set_left_panel_open(true);
+            win.set_active_tool_panel("protect".into());
+        }
+        "tool.pdfa" => {
+            win.set_left_panel_open(true);
+            win.set_active_tool_panel("print".into());
+        }
         other if other.starts_with("panel.") => {
             let panel = other.trim_start_matches("panel.");
             win.set_left_panel_open(true);
@@ -2264,6 +2336,8 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
                     "tiff" => export_tiff(s, pg, 2.0, &path).map(|_| ()).map_err(|e| e.to_string()),
                     "svg" => export_page_svg(s, pg, 2.0, &path).map(|_| ()).map_err(|e| e.to_string()),
                     "docx" => document_docx(s, &title, &path).map(|_| ()).map_err(|e| e.to_string()),
+                    "xlsx" => document_xlsx(s, &title, &path).map(|_| ()).map_err(|e| e.to_string()),
+                    "pptx" => document_pptx(s, &title, &path).map(|_| ()).map_err(|e| e.to_string()),
                     "rtf" => document_rtf(s, &title).and_then(|t| std::fs::write(&path, t).map_err(Into::into)).map_err(|e| e.to_string()),
                     "html" => export::document_html(s, &title).and_then(|t| std::fs::write(&path, t).map_err(Into::into)).map_err(|e| e.to_string()),
                     "md" => document_markdown(s, &title).and_then(|t| std::fs::write(&path, t).map_err(Into::into)).map_err(|e| e.to_string()),
@@ -3378,6 +3452,668 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
         });
     }
 
+    // Phase 2 Tools: Repair, Imposition, PII Redact, Sanitize, Scan Clean, Identify Forms, Pipelines, FDF, PDF/A-2b/PDF-X
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_repair(move || {
+            if let Some(win) = w.upgrade() {
+                let force = win.get_repair_force();
+                let mut st = c.borrow_mut();
+                let Some(doc) = st.active_doc_mut() else { return };
+                let was_encrypted = doc.session.is_encrypted();
+                let pw_opt = doc.password.clone();
+                let opts = RepairOptions {
+                    force,
+                    password: pw_opt.clone(),
+                };
+                match repair_pdf_with_options(doc.session.bytes(), &opts) {
+                    Ok((repaired, rep)) => {
+                        let pw = pw_opt.as_deref().unwrap_or(b"");
+                        let install_res = if was_encrypted {
+                            Document::from_bytes_with_password(repaired.clone(), pw)
+                                .map_err(|e| e.to_string())
+                                .and_then(|check| {
+                                    if check.security().is_none() {
+                                        Err("Repair blocked: output dropped encryption on a password-protected document.".into())
+                                    } else {
+                                        doc.session
+                                            .install_encrypted(repaired, pw)
+                                            .map_err(|e| e.to_string())
+                                    }
+                                })
+                        } else {
+                            doc.session.install(repaired).map_err(|e| e.to_string())
+                        };
+                        match install_res {
+                            Ok(()) => {
+                                let mut lines = vec![format!(
+                                    "Recovered {} obj(s) · Gen fixes: {} · XRef rebuilt: {}",
+                                    rep.recovered_objects,
+                                    rep.generation_fixes,
+                                    if rep.rebuilt_xref { "yes" } else { "no" }
+                                )];
+                                if !rep.unreadable_objects.is_empty() {
+                                    lines.push(format!(
+                                        "Unreadable objects: {:?}",
+                                        rep.unreadable_objects
+                                    ));
+                                }
+                                if rep.forced_signed_rewrite {
+                                    lines.push("Warning: forced rewrite invalidated existing signatures.".into());
+                                }
+                                lines.extend(rep.repair_log);
+                                doc.repair_log_text = lines.join("\n");
+                                doc.clamp_current_page();
+                                doc.signatures = verify_signatures(doc.session.document());
+                                doc.invalidate_search_if_stale();
+                                toast(&win, format!("PDF repaired ({} obj recovered)", rep.recovered_objects), "ok");
+                                sync_ui(&win, &st);
+                            }
+                            Err(e) => toast(&win, e, "err"),
+                        }
+                    }
+                    Err(e) => toast(&win, format!("Repair refused/failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_impose(move || {
+            if let Some(win) = w.upgrade() {
+                let mode = win.get_impose_mode_idx();
+                let nup = match win.get_impose_nup_idx() {
+                    0 => 2,
+                    2 => 9,
+                    3 => 16,
+                    _ => 4,
+                };
+                let margin = win.get_impose_margin().parse::<f64>().unwrap_or(18.0).max(0.0);
+                let gutter = win.get_impose_gutter().parse::<f64>().unwrap_or(12.0).max(0.0);
+                let border = win.get_impose_border();
+                let landscape = win.get_impose_landscape();
+                let rows = win.get_impose_tile_rows().parse::<usize>().unwrap_or(2).clamp(1, 12);
+                let cols = win.get_impose_tile_cols().parse::<usize>().unwrap_or(2).clamp(1, 12);
+                let overlap = win.get_impose_overlap().parse::<f64>().unwrap_or(18.0).max(0.0);
+                let cut_marks = win.get_impose_cut_marks();
+
+                let mut st = c.borrow_mut();
+                let (label, res) = match mode {
+                    1 => {
+                        let opts = BookletOptions {
+                            margin_pts: margin,
+                            gutter_pts: gutter,
+                            draw_border: border,
+                            ..Default::default()
+                        };
+                        ("Booklet imposition applied", st.apply_edit(|d| booklet_pdf(d, &opts)))
+                    }
+                    2 => {
+                        let opts = PosterOptions {
+                            cols,
+                            rows,
+                            overlap_pts: overlap,
+                            margin_pts: margin,
+                            cut_marks,
+                            tile_labels: true,
+                        };
+                        ("Poster tile split applied", st.apply_edit(|d| poster_split_pdf(d, &opts)))
+                    }
+                    _ => {
+                        let opts = NUpOptions {
+                            per_sheet: nup,
+                            margin_pts: margin,
+                            gutter_pts: gutter,
+                            draw_border: border,
+                            orientation: if landscape {
+                                SheetOrientation::Landscape
+                            } else {
+                                SheetOrientation::Auto
+                            },
+                            ..Default::default()
+                        };
+                        ("N-Up imposition applied", st.apply_edit(|d| n_up_pdf(d, &opts)))
+                    }
+                };
+                match res {
+                    Ok(()) => {
+                        win.set_show_impose_modal(false);
+                        toast(&win, label, "ok");
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("Imposition failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_pii_redact(move || {
+            if let Some(win) = w.upgrade() {
+                let mut presets = Vec::new();
+                if win.get_pii_credit_card() { presets.push(PiiPreset::CreditCard); }
+                if win.get_pii_iban() { presets.push(PiiPreset::Iban); }
+                if win.get_pii_ssn() { presets.push(PiiPreset::Ssn); }
+                if win.get_pii_email() { presets.push(PiiPreset::Email); }
+                if win.get_pii_phone() { presets.push(PiiPreset::Phone); }
+                if win.get_pii_ipv4() { presets.push(PiiPreset::Ipv4); }
+                let custom_raw = win.get_pii_custom_pattern().to_string();
+                let custom = (!custom_raw.trim().is_empty()).then_some(custom_raw.trim().to_string());
+                if presets.is_empty() && custom.is_none() {
+                    toast(&win, "Select at least one PII preset or enter a pattern.", "warn");
+                    return;
+                }
+                let scrub = win.get_redact_scrub_meta();
+                let author = win.get_author_name().to_string();
+                let mut st = c.borrow_mut();
+                let mut count = 0usize;
+                let mut summary = String::new();
+                let res = st.apply_edit(|d| {
+                    let (bytes, rep) = redact_pii(d, &presets, custom.as_deref(), scrub, &author)?;
+                    count = rep.redacted_count;
+                    if !rep.by_preset.is_empty() {
+                        summary = rep
+                            .by_preset
+                            .iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                    }
+                    Ok(bytes)
+                });
+                match res {
+                    Ok(()) => {
+                        if scrub {
+                            st.ui_cache.borrow_mut().force_meta_refresh = true;
+                        }
+                        let msg = if summary.is_empty() {
+                            format!("Redacted {count} PII match(es)")
+                        } else {
+                            format!("Redacted {count} PII match(es) ({summary})")
+                        };
+                        toast(&win, msg, if count > 0 { "ok" } else { "warn" });
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("PII redaction failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_sanitize(move || {
+            if let Some(win) = w.upgrade() {
+                let opts = SanitizeOptions {
+                    remove_javascript: win.get_san_js(),
+                    remove_actions: win.get_san_actions(),
+                    remove_links: win.get_san_links(),
+                    remove_embedded_files: win.get_san_attachments(),
+                    remove_metadata: win.get_san_metadata(),
+                    remove_annotations: win.get_san_annots(),
+                    remove_hidden_layers: win.get_san_hidden_layers(),
+                    remove_thumbnails: true,
+                };
+                let mut st = c.borrow_mut();
+                let mut msg = String::new();
+                let res = st.apply_edit(|d| {
+                    let (bytes, rep) = sanitize_pdf(d, &opts)?;
+                    msg = format!(
+                        "Sanitized: JS -{}, actions -{}, links -{}, files -{}, annots -{}, layers -{}",
+                        rep.js_removed,
+                        rep.actions_removed,
+                        rep.links_removed,
+                        rep.attachments_removed,
+                        rep.annotations_removed,
+                        rep.hidden_layers_removed
+                    );
+                    Ok(bytes)
+                });
+                match res {
+                    Ok(()) => {
+                        if opts.remove_metadata {
+                            st.ui_cache.borrow_mut().force_meta_refresh = true;
+                        }
+                        toast(&win, msg, "ok");
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("Sanitize failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_scan_clean(move || {
+            if let Some(win) = w.upgrade() {
+                let opts = ScanCleanOptions {
+                    deskew: win.get_scan_deskew(),
+                    despeckle: win.get_scan_despeckle(),
+                    background_whiten: win.get_scan_bg_whiten(),
+                    shadow_remove: win.get_scan_shadow_remove(),
+                    ..Default::default()
+                };
+                let mut st = c.borrow_mut();
+                let mut summary = String::new();
+                let res = st.apply_edit(|d| {
+                    let (bytes, rep) = clean_scanned_pdf(d, &opts)?;
+                    summary = format!(
+                        "Pages: {} · Images cleaned: {}\nMax skew: {:.2}° · Speckles removed: {}",
+                        rep.pages_processed,
+                        rep.images_cleaned,
+                        rep.max_skew_deg_corrected,
+                        rep.total_speckles_removed
+                    );
+                    Ok(bytes)
+                });
+                match res {
+                    Ok(()) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.scan_clean_summary = summary;
+                        }
+                        toast(&win, "Scan cleanup complete", "ok");
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("Scan cleanup failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_detect_forms(move || {
+            if let Some(win) = w.upgrade() {
+                let mut st = c.borrow_mut();
+                let mut summary = String::new();
+                let mut added = 0usize;
+                let res = st.apply_edit(|d| {
+                    let (bytes, rep) = identify_and_create_forms(d, &FormDetectOptions::default())?;
+                    added = rep.text_fields_added + rep.checkboxes_added;
+                    summary = format!(
+                        "Scanned {} page(s)\nAdded {} text, {} checkbox ({} overlap skipped)",
+                        rep.pages_scanned,
+                        rep.text_fields_added,
+                        rep.checkboxes_added,
+                        rep.skipped_overlaps
+                    );
+                    Ok(bytes)
+                });
+                match res {
+                    Ok(()) => {
+                        if let Some(doc) = st.active_doc_mut() {
+                            doc.form_detect_summary = summary;
+                        }
+                        if added > 0 {
+                            win.set_right_panel_open(true);
+                            win.set_right_tab(3);
+                        }
+                        toast(
+                            &win,
+                            format!("Identified and added {added} form field(s)"),
+                            if added > 0 { "ok" } else { "warn" },
+                        );
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("Form detection failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_pipeline_current(move || {
+            if let Some(win) = w.upgrade() {
+                let recipe = build_pipeline_recipe_from_ui(&win);
+                if recipe.steps.is_empty() {
+                    toast(&win, "Select at least one pipeline step.", "warn");
+                    return;
+                }
+                let mut st = c.borrow_mut();
+                let (bytes, title, was_encrypted, pw_opt) = {
+                    let Some(doc) = st.active_doc() else {
+                        toast(&win, "Open a PDF first.", "warn");
+                        return;
+                    };
+                    (
+                        doc.session.bytes().to_vec(),
+                        doc.session.title(),
+                        doc.session.is_encrypted(),
+                        doc.password.clone(),
+                    )
+                };
+                match run_pipeline_bytes(&bytes, &title, &recipe) {
+                    Ok((out_bytes, rep)) => {
+                        let summary = format_pipeline_file_report(&rep);
+                        win.set_pipe_summary(summary.into());
+                        if !rep.succeeded {
+                            toast(&win, rep.error.unwrap_or_else(|| "Pipeline failed".into()), "err");
+                            return;
+                        }
+                        if !recipe.dry_run {
+                            let protect_pw = recipe.steps.iter().rev().find_map(|s| match s {
+                                PipelineStep::Protect { user_password, .. } => {
+                                    Some(user_password.clone())
+                                }
+                                _ => None,
+                            });
+                            let pw_after = protect_pw
+                                .as_deref()
+                                .filter(|p| !p.is_empty())
+                                .map(str::as_bytes)
+                                .or(pw_opt.as_deref())
+                                .unwrap_or(b"");
+                            let has_protect = protect_pw.is_some();
+                            let install_res = Document::from_bytes_with_password(out_bytes.clone(), pw_after)
+                                .map_err(|e| e.to_string())
+                                .and_then(|check| {
+                                    if was_encrypted && !has_protect && check.security().is_none() {
+                                        return Err("Pipeline blocked: output removed encryption from a protected PDF.".into());
+                                    }
+                                    let doc = st.active_doc_mut().unwrap();
+                                    if check.security().is_some() {
+                                        if let Some(ref npw) = protect_pw {
+                                            doc.password = (!npw.is_empty()).then(|| npw.as_bytes().to_vec());
+                                        }
+                                        doc.session.install_encrypted(out_bytes, pw_after).map_err(|e| e.to_string())
+                                    } else {
+                                        doc.session.install(out_bytes).map_err(|e| e.to_string())
+                                    }
+                                });
+                            match install_res {
+                                Ok(()) => {
+                                    if let Some(doc) = st.active_doc_mut() {
+                                        doc.clamp_current_page();
+                                        doc.signatures = verify_signatures(doc.session.document());
+                                        doc.invalidate_search_if_stale();
+                                    }
+                                    st.ui_cache.borrow_mut().force_meta_refresh = true;
+                                    toast(&win, format!("Pipeline '{}' complete", recipe.name), "ok");
+                                    sync_ui(&win, &st);
+                                }
+                                Err(e) => toast(&win, e, "err"),
+                            }
+                        } else {
+                            toast(&win, format!("Dry-run '{}' complete (no bytes modified)", recipe.name), "ok");
+                        }
+                    }
+                    Err(e) => toast(&win, format!("Pipeline failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let w = win.as_weak();
+        win.on_run_pipeline_folder(move || {
+            if let Some(win) = w.upgrade() {
+                let recipe = build_pipeline_recipe_from_ui(&win);
+                if recipe.steps.is_empty() {
+                    toast(&win, "Select at least one pipeline step.", "warn");
+                    return;
+                }
+                let Some(in_dir) = FileDialog::new().set_title("Select Input PDF Folder").pick_folder() else { return };
+                let Some(out_dir) = FileDialog::new().set_title("Select Output Folder").pick_folder() else { return };
+                match run_pipeline_directory(&in_dir, &out_dir, &recipe) {
+                    Ok(rep) => {
+                        let mut lines = vec![format!(
+                            "{}{} · {}/{} succeeded ({} failed)",
+                            if rep.dry_run { "[DRY-RUN] " } else { "" },
+                            rep.recipe_name,
+                            rep.files_succeeded,
+                            rep.files_total,
+                            rep.files_failed
+                        )];
+                        for f in &rep.files {
+                            if let Some(ref e) = f.error {
+                                lines.push(format!("✗ {}: {e}", f.input));
+                            } else {
+                                lines.push(format!(
+                                    "✓ {}: {} → {}",
+                                    f.input,
+                                    format_bytes(f.before_bytes),
+                                    format_bytes(f.after_bytes)
+                                ));
+                            }
+                        }
+                        win.set_pipe_summary(lines.join("\n").into());
+                        toast(
+                            &win,
+                            format!("Batch pipeline: {}/{} succeeded", rep.files_succeeded, rep.files_total),
+                            if rep.files_failed == 0 { "ok" } else { "warn" },
+                        );
+                    }
+                    Err(e) => toast(&win, format!("Folder pipeline failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_pipeline_json(move || {
+            if let Some(win) = w.upgrade() {
+                let Some(path) = FileDialog::new().add_filter("JSON Recipe", &["json"]).pick_file() else { return };
+                let Ok(json) = std::fs::read_to_string(&path) else {
+                    toast(&win, "Could not read pipeline JSON file.", "err");
+                    return;
+                };
+                let recipe = match PipelineRecipe::from_json(&json) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        toast(&win, format!("{e}"), "err");
+                        return;
+                    }
+                };
+                let mut st = c.borrow_mut();
+                let (bytes, title, was_encrypted, pw_opt) = {
+                    let Some(doc) = st.active_doc() else {
+                        toast(&win, "Open a PDF before running a JSON recipe.", "warn");
+                        return;
+                    };
+                    (
+                        doc.session.bytes().to_vec(),
+                        doc.session.title(),
+                        doc.session.is_encrypted(),
+                        doc.password.clone(),
+                    )
+                };
+                match run_pipeline_bytes(&bytes, &title, &recipe) {
+                    Ok((out_bytes, rep)) => {
+                        win.set_pipe_summary(format_pipeline_file_report(&rep).into());
+                        if !rep.succeeded {
+                            toast(&win, rep.error.unwrap_or_else(|| "JSON pipeline failed".into()), "err");
+                            return;
+                        }
+                        if !recipe.dry_run {
+                            let protect_pw = recipe.steps.iter().rev().find_map(|s| match s {
+                                PipelineStep::Protect { user_password, .. } => {
+                                    Some(user_password.clone())
+                                }
+                                _ => None,
+                            });
+                            let pw_after = protect_pw
+                                .as_deref()
+                                .filter(|p| !p.is_empty())
+                                .map(str::as_bytes)
+                                .or(pw_opt.as_deref())
+                                .unwrap_or(b"");
+                            let has_protect = protect_pw.is_some();
+                            let install_res = Document::from_bytes_with_password(out_bytes.clone(), pw_after)
+                                .map_err(|e| e.to_string())
+                                .and_then(|check| {
+                                    if was_encrypted && !has_protect && check.security().is_none() {
+                                        return Err("Pipeline blocked: output removed encryption from a protected PDF.".into());
+                                    }
+                                    let doc = st.active_doc_mut().unwrap();
+                                    if check.security().is_some() {
+                                        if let Some(ref npw) = protect_pw {
+                                            doc.password = (!npw.is_empty()).then(|| npw.as_bytes().to_vec());
+                                        }
+                                        doc.session.install_encrypted(out_bytes, pw_after).map_err(|e| e.to_string())
+                                    } else {
+                                        doc.session.install(out_bytes).map_err(|e| e.to_string())
+                                    }
+                                });
+                            match install_res {
+                                Ok(()) => {
+                                    if let Some(doc) = st.active_doc_mut() {
+                                        doc.clamp_current_page();
+                                        doc.signatures = verify_signatures(doc.session.document());
+                                        doc.invalidate_search_if_stale();
+                                    }
+                                    st.ui_cache.borrow_mut().force_meta_refresh = true;
+                                    toast(&win, format!("JSON pipeline '{}' applied", recipe.name), "ok");
+                                    sync_ui(&win, &st);
+                                }
+                                Err(e) => toast(&win, e, "err"),
+                            }
+                        } else {
+                            toast(&win, format!("JSON dry-run '{}' complete", recipe.name), "ok");
+                        }
+                    }
+                    Err(e) => toast(&win, format!("JSON pipeline failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_export_comments_fdf(move || {
+            if let Some(win) = w.upgrade() {
+                let Some(path) = FileDialog::new().add_filter("FDF", &["fdf"]).set_file_name("comments.fdf").save_file() else { return };
+                let st = c.borrow();
+                if let Some(doc) = st.active_doc() {
+                    match export_comments_fdf(doc.session.document()).and_then(|b| std::fs::write(&path, b).map_err(Into::into)) {
+                        Ok(_) => toast(&win, "Comments exported as FDF", "ok"),
+                        Err(e) => toast(&win, format!("FDF export failed: {e}"), "err"),
+                    }
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_import_comments_fdf(move || {
+            if let Some(win) = w.upgrade() {
+                let Some(path) = FileDialog::new().add_filter("FDF", &["fdf"]).pick_file() else { return };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    toast(&win, "Could not read FDF file", "err");
+                    return;
+                };
+                let mut st = c.borrow_mut();
+                let mut count = 0usize;
+                let res = st.apply_edit(|d| {
+                    let (b, n) = import_comments_fdf(d, &bytes)?;
+                    count = n;
+                    Ok(b)
+                });
+                match res {
+                    Ok(()) => {
+                        toast(&win, format!("Imported {count} comment(s) from FDF"), "ok");
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("FDF import failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_pdfa_check(move || {
+            if let Some(win) = w.upgrade() {
+                let mut st = c.borrow_mut();
+                if let Some(doc) = st.active_doc_mut() {
+                    let r_a2b = validate_pdfa2b(doc.session.document());
+                    let r_x1a = validate_pdfx1a(doc.session.document());
+                    let r_x4 = validate_pdfx4(doc.session.document());
+                    doc.pdfa_summary = format!(
+                        "PDF/A-2b: {}  ·  XMP: {}  ·  ICC OI: {}\nPDF/X-1a: {}  ·  PDF/X-4: {}\nNon-embedded fonts: {}/{}",
+                        if r_a2b.compliant { "PASS" } else { "FAIL" },
+                        if r_a2b.xmp_present { "yes" } else { "no" },
+                        if r_a2b.icc_profile_present { "yes" } else { "no" },
+                        if r_x1a.compliant { "PASS" } else { "FAIL" },
+                        if r_x4.compliant { "PASS" } else { "FAIL" },
+                        r_a2b.fonts_non_embedded,
+                        r_a2b.fonts_total
+                    );
+                    doc.audit = r_a2b
+                        .checks
+                        .into_iter()
+                        .map(|ci| AuditFinding {
+                            category: r_a2b.standard.clone(),
+                            rule: ci.rule,
+                            severity: ci.severity,
+                            detail: ci.detail,
+                        })
+                        .collect();
+                    win.set_right_panel_open(true);
+                    win.set_right_tab(7);
+                    toast(
+                        &win,
+                        format!(
+                            "PDF/A-2b check: {}",
+                            if r_a2b.compliant { "COMPLIANT" } else { "issues found" }
+                        ),
+                        if r_a2b.compliant { "ok" } else { "warn" },
+                    );
+                    sync_ui(&win, &st);
+                }
+            }
+        });
+    }
+    {
+        let (w, c) = cb!(w, c);
+        win.on_run_pdfa_convert(move || {
+            if let Some(win) = w.upgrade() {
+                let title = win.get_a11y_title().to_string();
+                let mut st = c.borrow_mut();
+                let mut rep_opt = None;
+                let res = st.apply_edit(|d| {
+                    let (bytes, rep) = convert_to_pdfa2b(d, &title)?;
+                    rep_opt = Some(rep);
+                    Ok(bytes)
+                });
+                match res {
+                    Ok(()) => {
+                        if let (Some(doc), Some(rep)) = (st.active_doc_mut(), rep_opt) {
+                            doc.pdfa_summary = format!(
+                                "Converted → PDF/A-2b: {}\nXMP: {} · OutputIntent ICC: {}\nNon-embedded fonts: {}/{}",
+                                if rep.compliant { "PASS" } else { "partial (see Audit)" },
+                                if rep.xmp_present { "yes" } else { "no" },
+                                if rep.icc_profile_present { "yes" } else { "no" },
+                                rep.fonts_non_embedded,
+                                rep.fonts_total
+                            );
+                            let compliant = rep.compliant;
+                            let std_label = rep.standard;
+                            doc.audit = rep
+                                .checks
+                                .into_iter()
+                                .map(|ci| AuditFinding {
+                                    category: std_label.clone(),
+                                    rule: ci.rule,
+                                    severity: ci.severity,
+                                    detail: ci.detail,
+                                })
+                                .collect();
+                            st.ui_cache.borrow_mut().force_meta_refresh = true;
+                            win.set_right_panel_open(true);
+                            win.set_right_tab(7);
+                            toast(
+                                &win,
+                                if compliant {
+                                    "Converted to PDF/A-2b (compliant)"
+                                } else {
+                                    "Embedded PDF/A-2b XMP + sRGB ICC (check Audit)"
+                                },
+                                if compliant { "ok" } else { "warn" },
+                            );
+                        }
+                        sync_ui(&win, &st);
+                    }
+                    Err(e) => toast(&win, format!("PDF/A-2b convert failed: {e}"), "err"),
+                }
+            }
+        });
+    }
+
     {
         let (w, c) = cb!(w, c);
         win.window().on_close_requested(move || {
@@ -3438,4 +4174,153 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     win.run().map_err(|e| anyhow::anyhow!("Slint runtime error: {e}"))
+}
+
+fn build_pipeline_recipe_from_ui(win: &MainWindow) -> PipelineRecipe {
+    let mut steps = Vec::new();
+    if win.get_pipe_repair() {
+        steps.push(PipelineStep::Repair {
+            force: win.get_repair_force(),
+        });
+    }
+    if win.get_pipe_scan_clean() {
+        steps.push(PipelineStep::ScanClean {
+            deskew: win.get_scan_deskew(),
+            despeckle: win.get_scan_despeckle(),
+            background_whiten: win.get_scan_bg_whiten(),
+            shadow_remove: win.get_scan_shadow_remove(),
+            max_skew_deg: 12.0,
+            speckle_size: 3,
+        });
+    }
+    if win.get_pipe_watermark() {
+        steps.push(PipelineStep::Watermark {
+            text: win.get_wm_text().to_string(),
+            font_size: win.get_wm_size().parse().unwrap_or(48.0),
+            opacity: win.get_wm_opacity().parse().unwrap_or(0.25),
+            angle_deg: win.get_wm_angle().parse().unwrap_or(45.0),
+            behind: false,
+        });
+    }
+    if win.get_pipe_header_footer() {
+        steps.push(PipelineStep::HeaderFooter {
+            header_left: win.get_hf_header_left().to_string(),
+            header_center: win.get_hf_header().to_string(),
+            header_right: win.get_hf_header_right().to_string(),
+            footer_left: win.get_hf_footer_left().to_string(),
+            footer_center: win.get_hf_footer().to_string(),
+            footer_right: win.get_hf_footer_right().to_string(),
+            font_size: 9.0,
+        });
+    }
+    if win.get_pipe_bates() {
+        steps.push(PipelineStep::Bates {
+            prefix: win.get_bates_prefix().to_string(),
+            suffix: String::new(),
+            start_number: win.get_bates_start().parse().unwrap_or(1),
+            digits: 6,
+            position: 0,
+        });
+    }
+    if win.get_pipe_redact_pii() {
+        let mut presets = Vec::new();
+        if win.get_pii_credit_card() { presets.push("credit_card".into()); }
+        if win.get_pii_iban() { presets.push("iban".into()); }
+        if win.get_pii_ssn() { presets.push("ssn".into()); }
+        if win.get_pii_email() { presets.push("email".into()); }
+        if win.get_pii_phone() { presets.push("phone".into()); }
+        if win.get_pii_ipv4() { presets.push("ipv4".into()); }
+        let custom = win.get_pii_custom_pattern().to_string();
+        steps.push(PipelineStep::RedactPii {
+            presets,
+            custom_pattern: (!custom.trim().is_empty()).then_some(custom.trim().to_string()),
+            scrub_metadata: win.get_redact_scrub_meta(),
+            author: win.get_author_name().to_string(),
+        });
+    }
+    if win.get_pipe_sanitize() {
+        steps.push(PipelineStep::Sanitize {
+            remove_javascript: win.get_san_js(),
+            remove_actions: win.get_san_actions(),
+            remove_links: win.get_san_links(),
+            remove_embedded_files: win.get_san_attachments(),
+            remove_metadata: win.get_san_metadata(),
+            remove_annotations: win.get_san_annots(),
+            remove_hidden_layers: win.get_san_hidden_layers(),
+            remove_thumbnails: true,
+        });
+    }
+    if win.get_pipe_detect_forms() {
+        steps.push(PipelineStep::DetectForms {
+            detect_lines: true,
+            detect_boxes: true,
+            detect_checkboxes: true,
+        });
+    }
+    if win.get_pipe_nup() {
+        let per_sheet = match win.get_impose_nup_idx() {
+            0 => 2,
+            2 => 9,
+            3 => 16,
+            _ => 4,
+        };
+        steps.push(PipelineStep::NUp {
+            per_sheet,
+            margin_pts: win.get_impose_margin().parse().unwrap_or(18.0),
+            gutter_pts: win.get_impose_gutter().parse().unwrap_or(12.0),
+            draw_border: win.get_impose_border(),
+        });
+    }
+    if win.get_pipe_booklet() {
+        steps.push(PipelineStep::Booklet {
+            margin_pts: win.get_impose_margin().parse().unwrap_or(18.0),
+            gutter_pts: win.get_impose_gutter().parse().unwrap_or(12.0),
+            draw_fold_line: true,
+            right_to_left: false,
+        });
+    }
+    if win.get_pipe_optimize() {
+        steps.push(PipelineStep::Optimize);
+    }
+    if win.get_pipe_pdfa() {
+        steps.push(PipelineStep::PdfaConvert {
+            title: win.get_a11y_title().to_string(),
+        });
+    }
+    if win.get_pipe_protect() {
+        let strength = match win.get_protect_strength() {
+            0 => "rc4_128",
+            1 => "aes128",
+            _ => "aes256",
+        };
+        steps.push(PipelineStep::Protect {
+            user_password: win.get_protect_user_pw().to_string(),
+            owner_password: win.get_protect_owner_pw().to_string(),
+            read_only: !win.get_perm_modify(),
+            strength: strength.into(),
+        });
+    }
+    PipelineRecipe {
+        name: "AcroForge Batch Pipeline".into(),
+        description: "Configured via AcroForge UI".into(),
+        dry_run: win.get_pipe_dry_run(),
+        steps,
+    }
+}
+
+fn format_pipeline_file_report(rep: &acroforge_doc::PipelineFileReport) -> String {
+    let mut lines = vec![format!(
+        "{}{} · {} → {}",
+        if rep.dry_run { "[DRY-RUN] " } else { "" },
+        rep.input,
+        format_bytes(rep.before_bytes),
+        format_bytes(rep.after_bytes)
+    )];
+    for st in &rep.steps {
+        lines.push(format!("[{}] {}: {}", st.status, st.step, st.detail));
+    }
+    if let Some(ref e) = rep.error {
+        lines.push(format!("Error: {e}"));
+    }
+    lines.join("\n")
 }

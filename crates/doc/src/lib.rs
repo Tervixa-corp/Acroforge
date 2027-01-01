@@ -22,10 +22,17 @@ pub mod bookmarks;
 pub mod create;
 pub mod export;
 pub mod export_extra;
+pub mod export_office;
+pub mod form_detect;
 pub mod forms;
 pub mod metadata;
+pub mod pdfa;
+pub mod pii_redact;
+pub mod pipeline;
 pub mod pro_features;
 pub mod protect;
+pub mod sanitize;
+pub mod scan_clean;
 pub mod search;
 pub mod session;
 
@@ -41,12 +48,15 @@ pub use advanced::{
 };
 pub use pro_features::{
     compare_report_html, create_combo_box, create_signature_field, delete_attachment,
-    import_comments_xfdf, inspect_raw, ocr_image_to_pdf, parse_page_range, prepare_print_pdf,
+    export_comments_fdf, export_comments_xfdf_rich, import_comments_fdf, import_comments_xfdf,
+    inspect_raw, ocr_image_to_pdf, parse_page_range, prepare_print_pdf,
     replace_in_content_stream, replace_text_in_pdf, set_page_labels, sign_document_ed25519,
     strip_texts_from_page_stream, verify_signatures_full, verify_signatures_with_trusted_keys,
     LabelStyle, PdfInspection,
 };
-pub use annotate::{AnnotInfo, AnnotStyle, Mark};
+pub use annotate::{add_stamp_upright, AnnotInfo, AnnotStyle, Mark};
+pub use pii_redact::{is_valid_iban, is_valid_luhn, redact_pii, scan_pii, PiiMatch, PiiPreset, PiiRedactReport};
+pub use sanitize::{sanitize_pdf, SanitizeOptions, SanitizeReport};
 pub use bookmarks::Bookmark;
 pub use create::{
     blank_pdf, create_from_image_bytes, create_from_images, create_from_text, overlay_image,
@@ -56,6 +66,26 @@ pub use export::{export_all, export_page, ExportFormat};
 pub use export_extra::{
     document_csv, document_docx, document_markdown, document_rtf, document_xml, export_page_svg,
     export_tiff,
+};
+pub use export_office::{
+    document_pptx, document_pptx_bytes, document_pptx_with_scale, document_xlsx,
+    document_xlsx_bytes,
+};
+pub use form_detect::{
+    detect_form_fields, identify_and_create_forms, DetectedField, DetectedFieldKind,
+    FormDetectOptions, FormDetectReport,
+};
+pub use pdfa::{
+    build_minimal_srgb_icc, convert_to_pdfa2b, validate_pdfa2b, validate_pdfx1a, validate_pdfx4,
+    validate_standard, PdfACheckItem, PdfAReport, PdfStandard,
+};
+pub use pipeline::{
+    run_pipeline_bytes, run_pipeline_directory, run_pipeline_json_bytes, run_pipeline_json_dir,
+    PipelineFileReport, PipelineRecipe, PipelineReport, PipelineStep, PipelineStepLog,
+};
+pub use scan_clean::{
+    clean_rgba_buffer, clean_scanned_pdf, estimate_skew_angle, ScanCleanOptions, ScanCleanReport,
+    ScanCleanStats, ScanImageReport,
 };
 pub use forms::{Field, FieldKind};
 pub use metadata::{DocumentInfo, Metadata};
