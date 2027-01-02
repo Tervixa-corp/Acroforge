@@ -1,0 +1,1202 @@
+// AcroForge v2.0 — Custom Matte Tonal Widgets (Dark & Light Cohesive)
+// Zero std-widgets chrome leaks, zero gradients, strict concentric radii.
+
+import { Theme } from "theme.slint";
+
+export component VecIcon inherits Rectangle {
+    in property <string> path-data;
+    in property <color> icon-color: Theme.text-secondary;
+    in property <length> icon-size: 16px;
+    in property <length> stroke-w: 1.65px;
+    in property <bool> filled: false;
+
+    width: root.icon-size;
+    height: root.icon-size;
+    background: transparent;
+
+    Path {
+        width: root.icon-size;
+        height: root.icon-size;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.path-data;
+        stroke: root.filled ? transparent : root.icon-color;
+        stroke-width: root.filled ? 0px : root.stroke-w;
+        fill: root.filled ? root.icon-color : transparent;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+// Flat matte cobalt folded-document app mark (assets/icon.png)
+export component AfBrandMark inherits Rectangle {
+    in property <length> size: 32px;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size * 0.28;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
+    clip: true;
+    background: transparent;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: "AcroForge Home";
+    accessible-action-default => { root.clicked(); }
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../../assets/icon.png");
+        image-fit: contain;
+        accessible-role: none;
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Custom matte tonal text input (zero Fluent chrome, works identically in Dark & Light)
+export component AfInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text: "";
+    in property <bool> password: false;
+    in property <bool> read-only: false;
+    in property <bool> mono: false;
+    in property <bool> pill: false;
+    in property <bool> auto-focus: false;
+    in property <length> input-height: 36px;
+    in property <length> font-sz: 12.5px;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <string> leading-icon: "";
+    callback edited(string);
+    callback accepted(string);
+    callback focus-lost(string);
+
+    public function focus-input() {
+        ti.focus();
+    }
+
+    init => {
+        if root.auto-focus {
+            ti.focus();
+        }
+    }
+
+    height: root.input-height;
+    min-width: 36px;
+    border-radius: root.pill ? (root.height / 2) : Theme.radius-md;
+    background: ti.has-focus ? Theme.surface-container : Theme.surface-container-low;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: ti.has-focus ? Theme.accent-focus
+        : (ta-hover.has-hover ? Theme.border-strong : Theme.border-default);
+    opacity: root.read-only ? 0.68 : 1.0;
+
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    ta-hover := TouchArea {
+        mouse-cursor: root.read-only ? MouseCursor.default : MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.horizontal-alignment == center ? 4px : (root.pill ? 14px : 11px);
+        padding-right: root.horizontal-alignment == center ? 4px : (root.pill ? 14px : 11px);
+        spacing: 7px;
+
+        if root.leading-icon != "": VecIcon {
+            path-data: root.leading-icon;
+            icon-size: 14px;
+            icon-color: ti.has-focus ? Theme.accent-text : Theme.text-muted;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" && root.placeholder-text != "": Text {
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder-text;
+                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+                font-size: root.font-sz;
+                font-weight: 400;
+                color: Theme.text-muted;
+                horizontal-alignment: root.horizontal-alignment;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            ti := TextInput {
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                input-type: root.password ? InputType.password : InputType.text;
+                read-only: root.read-only;
+                single-line: true;
+                font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+                font-size: root.font-sz;
+                font-weight: root.mono ? 500 : 400;
+                color: Theme.text-primary;
+                horizontal-alignment: root.horizontal-alignment;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent-soft;
+                selection-foreground-color: Theme.text-primary;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.focus-lost(self.text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Custom matte tonal ComboBox with floating PopupWindow (zero dark Fluent popup leaks)
+export component AfComboBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <length> combo-height: 36px;
+    callback selected(int);
+
+    property <int> highlighted-index: 0;
+    property <bool> popup-open: false;
+    property <string> current-label: (root.current-index >= 0 && root.current-index < root.model.length)
+        ? root.model[root.current-index]
+        : "";
+
+    function open-popup() {
+        root.highlighted-index = root.model.length > 0
+            ? max(0, min(root.current-index, root.model.length - 1))
+            : 0;
+        root.popup-open = true;
+        popup.show();
+    }
+
+    function select-index(idx: int) {
+        if idx >= 0 && idx < root.model.length {
+            root.current-index = idx;
+            root.highlighted-index = idx;
+            root.selected(idx);
+        }
+    }
+
+    height: root.combo-height;
+    min-width: 80px;
+    border-radius: Theme.radius-md;
+    background: ta.pressed ? Theme.surface-container-highest
+        : (ta.has-hover ? Theme.surface-container-high : Theme.surface-container-low);
+    border-width: (fs.has-focus || root.popup-open) ? 1.5px : 1px;
+    border-color: (fs.has-focus || root.popup-open) ? Theme.accent-focus
+        : (ta.has-hover ? Theme.border-strong : Theme.border-default);
+    forward-focus: fs;
+
+    accessible-role: combobox;
+    accessible-enabled: true;
+    accessible-expandable: true;
+    accessible-expanded: root.popup-open;
+    accessible-value: root.current-label;
+    accessible-action-expand => { root.open-popup(); }
+
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        Text {
+            text: root.current-label;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: 400;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        VecIcon {
+            path-data: "M6 9l6 6 6-6";
+            icon-size: 14px;
+            icon-color: Theme.text-muted;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.open-popup();
+                return accept;
+            } else if event.text == Key.DownArrow {
+                if root.model.length > 0 {
+                    root.select-index(min(root.model.length - 1, root.current-index + 1));
+                }
+                return accept;
+            } else if event.text == Key.UpArrow {
+                if root.model.length > 0 {
+                    root.select-index(max(0, root.current-index - 1));
+                }
+                return accept;
+            } else if event.text == Key.Home {
+                if root.model.length > 0 {
+                    root.select-index(0);
+                }
+                return accept;
+            } else if event.text == Key.End {
+                if root.model.length > 0 {
+                    root.select-index(root.model.length - 1);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.open-popup();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: max(root.width, 140px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        forward-focus: popup-fs;
+
+        popup-fs := FocusScope {
+            focus-changed-event => {
+                root.popup-open = self.has-focus;
+            }
+
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    if root.model.length > 0 {
+                        root.highlighted-index = min(root.model.length - 1, root.highlighted-index + 1);
+                    }
+                    return accept;
+                } else if event.text == Key.UpArrow {
+                    if root.model.length > 0 {
+                        root.highlighted-index = max(0, root.highlighted-index - 1);
+                    }
+                    return accept;
+                } else if event.text == Key.Home {
+                    root.highlighted-index = 0;
+                    return accept;
+                } else if event.text == Key.End {
+                    if root.model.length > 0 {
+                        root.highlighted-index = root.model.length - 1;
+                    }
+                    return accept;
+                } else if event.text == Key.Return || event.text == Key.Space {
+                    root.select-index(root.highlighted-index);
+                    root.popup-open = false;
+                    popup.close();
+                    fs.focus();
+                    return accept;
+                } else if event.text == Key.Escape {
+                    root.popup-open = false;
+                    popup.close();
+                    fs.focus();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.surface-popover;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                drop-shadow-blur: 20px;
+                drop-shadow-color: Theme.shadow-popover;
+                drop-shadow-offset-y: 6px;
+
+                VerticalLayout {
+                    padding: 4px;
+                    spacing: 2px;
+
+                    for item[idx] in root.model: Rectangle {
+                        height: 32px;
+                        border-radius: 10px;
+                        background: idx == root.current-index
+                            ? Theme.accent-soft
+                            : ((ita.has-hover || idx == root.highlighted-index) ? Theme.surface-container-high : transparent);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            Text {
+                                text: item;
+                                font-family: Theme.font-sans;
+                                font-size: 12.5px;
+                                font-weight: idx == root.current-index ? 600 : 400;
+                                color: idx == root.current-index ? Theme.accent-text : Theme.text-primary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if idx == root.current-index: VecIcon {
+                                path-data: "M5 12l5 5L20 7";
+                                icon-size: 13px;
+                                stroke-w: 2.1px;
+                                icon-color: Theme.accent-text;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+
+                        ita := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.select-index(idx);
+                                root.popup-open = false;
+                                popup.close();
+                                fs.focus();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Custom matte tonal CheckBox (18x18 rounded-6 box, crisp white check, full-row hit target)
+export component AfCheckBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: 28px;
+    border-radius: 8px;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
+    background: ta.has-hover && root.enabled ? Theme.surface-container-high : transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+    forward-focus: fs;
+
+    accessible-role: checkbox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    animate background { duration: 110ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 6px;
+        spacing: 9px;
+
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: 6px;
+            y: (parent.height - self.height) / 2;
+            background: root.checked ? Theme.accent : Theme.surface-container-low;
+            border-width: root.checked ? 0px : 1.5px;
+            border-color: (ta.has-hover || fs.has-focus) && root.enabled ? Theme.accent-focus : Theme.border-strong;
+
+            animate background { duration: 110ms; easing: ease-out; }
+            animate border-color { duration: 110ms; easing: ease-out; }
+
+            if root.checked: VecIcon {
+                path-data: "M5 12l4.5 4.5L19 7";
+                icon-size: 12px;
+                stroke-w: 2.2px;
+                icon-color: Theme.on-accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: 400;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            fs.focus();
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// Custom slim overlay scrollbar container (Flickable wheel + draggable thumb, Dark & Light safe)
+export component AfScrollView inherits Rectangle {
+    in property <length> content-width: self.width;
+    in property <length> content-height: self.height;
+    in property <bool> show-h-scrollbar: false;
+    in property <bool> pan-enabled: false;
+    out property <length> visible-width: f.width;
+    out property <length> visible-height: f.height;
+    in-out property <length> viewport-y <=> f.content-y;
+    in-out property <length> viewport-x <=> f.content-x;
+
+    property <bool> show-v: root.content-height > f.height + 1px;
+    property <length> max-scroll-y: max(0px, root.content-height - f.height);
+    property <length> v-track-h: max(0px, f.height - (root.show-h ? 14px : 8px));
+    property <length> v-thumb-h: root.show-v ? max(28px, root.v-track-h * (f.height / max(1px, root.content-height))) : 0px;
+    property <length> v-travel: max(1px, root.v-track-h - root.v-thumb-h);
+    property <float> v-frac: root.max-scroll-y > 0px ? clamp((-f.content-y) / root.max-scroll-y, 0.0, 1.0) : 0.0;
+
+    property <bool> show-h: root.show-h-scrollbar && root.content-width > f.width + 1px;
+    property <length> max-scroll-x: max(0px, root.content-width - f.width);
+    property <length> h-track-w: max(0px, f.width - (root.show-v ? 14px : 8px));
+    property <length> h-thumb-w: root.show-h ? max(28px, root.h-track-w * (f.width / max(1px, root.content-width))) : 0px;
+    property <length> h-travel: max(1px, root.h-track-w - root.h-thumb-w);
+    property <float> h-frac: root.max-scroll-x > 0px ? clamp((-f.content-x) / root.max-scroll-x, 0.0, 1.0) : 0.0;
+
+    clip: true;
+    background: transparent;
+
+    f := Flickable {
+        width: root.width;
+        height: root.height;
+        content-width: max(self.width, root.content-width);
+        content-height: max(self.height, root.content-height);
+        interactive: false;
+
+        @children
+    }
+
+    // Hand-tool drag panning overlay (sits below scrollbar thumbs so scrollbars stay draggable)
+    if root.pan-enabled: TouchArea {
+        property <length> drag-start-x: 0px;
+        property <length> drag-start-y: 0px;
+        property <length> drag-start-vx: 0px;
+        property <length> drag-start-vy: 0px;
+        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.grab;
+
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                self.drag-start-x = self.mouse-x;
+                self.drag-start-y = self.mouse-y;
+                self.drag-start-vx = f.content-x;
+                self.drag-start-vy = f.content-y;
+            }
+        }
+        moved => {
+            if self.pressed {
+                f.content-x = max(-root.max-scroll-x, min(0px, self.drag-start-vx + (self.mouse-x - self.drag-start-x)));
+                f.content-y = max(-root.max-scroll-y, min(0px, self.drag-start-vy + (self.mouse-y - self.drag-start-y)));
+            }
+        }
+    }
+
+    // Vertical slim overlay scrollbar thumb
+    if root.show-v: Rectangle {
+        x: parent.width - 9px;
+        y: 4px;
+        width: 7px;
+        height: root.v-track-h;
+        background: transparent;
+
+        Rectangle {
+            x: vta.has-hover || vta.pressed ? 1px : 2px;
+            y: root.v-frac * (root.v-track-h - root.v-thumb-h);
+            width: vta.has-hover || vta.pressed ? 5px : 4px;
+            height: root.v-thumb-h;
+            border-radius: 2.5px;
+            background: vta.has-hover || vta.pressed ? Theme.scrollbar-thumb-hover : Theme.scrollbar-thumb;
+
+            animate background { duration: 120ms; easing: ease-out; }
+        }
+
+        vta := TouchArea {
+            property <length> drag-start-y: 0px;
+            property <length> drag-start-vp: 0px;
+            mouse-cursor: pointer;
+
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    self.drag-start-y = self.mouse-y;
+                    self.drag-start-vp = f.content-y;
+                    // Jump if clicked outside thumb
+                    if self.mouse-y < root.v-frac * (root.v-track-h - root.v-thumb-h)
+                        || self.mouse-y > root.v-frac * (root.v-track-h - root.v-thumb-h) + root.v-thumb-h {
+                        f.content-y = -clamp((self.mouse-y - root.v-thumb-h / 2) / root.v-travel, 0.0, 1.0) * root.max-scroll-y;
+                        self.drag-start-vp = f.content-y;
+                    }
+                }
+            }
+            moved => {
+                if self.pressed {
+                    f.content-y = -clamp((-self.drag-start-vp + (self.mouse-y - self.drag-start-y) * (root.max-scroll-y / root.v-travel)) / max(1px, root.max-scroll-y), 0.0, 1.0) * root.max-scroll-y;
+                }
+            }
+        }
+    }
+
+    // Horizontal slim overlay scrollbar thumb
+    if root.show-h: Rectangle {
+        x: 4px;
+        y: parent.height - 9px;
+        width: root.h-track-w;
+        height: 7px;
+        background: transparent;
+
+        Rectangle {
+            x: root.h-frac * (root.h-track-w - root.h-thumb-w);
+            y: hta.has-hover || hta.pressed ? 1px : 2px;
+            width: root.h-thumb-w;
+            height: hta.has-hover || hta.pressed ? 5px : 4px;
+            border-radius: 2.5px;
+            background: hta.has-hover || hta.pressed ? Theme.scrollbar-thumb-hover : Theme.scrollbar-thumb;
+
+            animate background { duration: 120ms; easing: ease-out; }
+        }
+
+        hta := TouchArea {
+            property <length> drag-start-x: 0px;
+            property <length> drag-start-vp: 0px;
+            mouse-cursor: pointer;
+
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    self.drag-start-x = self.mouse-x;
+                    self.drag-start-vp = f.content-x;
+                    if self.mouse-x < root.h-frac * (root.h-track-w - root.h-thumb-w)
+                        || self.mouse-x > root.h-frac * (root.h-track-w - root.h-thumb-w) + root.h-thumb-w {
+                        f.content-x = -clamp((self.mouse-x - root.h-thumb-w / 2) / root.h-travel, 0.0, 1.0) * root.max-scroll-x;
+                        self.drag-start-vp = f.content-x;
+                    }
+                }
+            }
+            moved => {
+                if self.pressed {
+                    f.content-x = -clamp((-self.drag-start-vp + (self.mouse-x - self.drag-start-x) * (root.max-scroll-x / root.h-travel)) / max(1px, root.max-scroll-x), 0.0, 1.0) * root.max-scroll-x;
+                }
+            }
+        }
+    }
+}
+
+// Capsule / Circular icon or labeled toolbar pill button
+export component IconBtn inherits Rectangle {
+    in property <string> path-data;
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <bool> danger-active: false;
+    in property <bool> accent-filled: false;
+    in property <bool> enabled-btn: true;
+    in property <length> btn-size: 34px;
+    in property <length> icon-sz: 15px;
+    callback clicked();
+
+    width: root.label == "" ? root.btn-size : layout.preferred-width;
+    height: root.btn-size;
+    border-radius: root.height / 2;
+    background: root.accent-filled
+        ? (ta.pressed ? Theme.accent-pressed : (ta.has-hover && root.enabled-btn ? Theme.accent-hover : Theme.accent))
+        : (root.active
+            ? (root.danger-active ? Theme.danger-soft : Theme.accent-soft)
+            : (ta.pressed ? Theme.surface-container-highest
+                : (ta.has-hover && root.enabled-btn ? Theme.surface-container-high : transparent)));
+    border-width: fs.has-focus ? 1.5px : (root.active && root.danger-active ? 1px : 0px);
+    border-color: fs.has-focus
+        ? (root.accent-filled ? Theme.text-primary : Theme.accent-focus)
+        : (root.active && root.danger-active ? Theme.danger.with-alpha(0.45) : transparent);
+    opacity: root.enabled-btn ? 1.0 : 0.38;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-enabled: root.enabled-btn;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if root.enabled-btn {
+            root.clicked();
+        }
+    }
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    layout := HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        padding-left: root.label == "" ? 0px : 11px;
+        padding-right: root.label == "" ? 0px : 12px;
+
+        VecIcon {
+            path-data: root.path-data;
+            icon-size: root.icon-sz;
+            icon-color: root.accent-filled ? Theme.on-accent
+                : (root.active
+                    ? (root.danger-active ? Theme.danger-text : Theme.accent-text)
+                    : (ta.has-hover && root.enabled-btn ? Theme.text-primary : Theme.text-secondary));
+            y: (parent.height - self.height) / 2;
+        }
+        if root.label != "": Text {
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: root.active || root.accent-filled ? 600 : 500;
+            color: root.accent-filled ? Theme.on-accent
+                : (root.active
+                    ? (root.danger-active ? Theme.danger-text : Theme.accent-text)
+                    : (ta.has-hover && root.enabled-btn ? Theme.text-primary : Theme.text-secondary));
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled-btn;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Full-pill action button (primary cobalt, secondary ghost, danger filled, danger soft)
+export component PrimaryBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-path: "";
+    in property <bool> danger: false;
+    in property <bool> danger-soft: false;
+    in property <bool> ghost: false;
+    in property <length> btn-height: 36px;
+    in property <length> pad-h: 16px;
+    in property <bool> enabled-btn: true;
+    callback clicked();
+
+    height: root.btn-height;
+    min-width: content.preferred-width;
+    border-radius: root.height / 2;
+    background: !root.enabled-btn ? Theme.surface-container-high
+        : root.danger-soft ? (ta.pressed ? Theme.danger-soft : (ta.has-hover ? Theme.danger-soft : Theme.surface-container-high))
+        : root.ghost ? (ta.pressed ? Theme.surface-container-highest : (ta.has-hover ? Theme.surface-container-highest : Theme.surface-container-high))
+        : root.danger ? (ta.pressed ? Theme.danger-pressed : (ta.has-hover ? Theme.danger-hover : Theme.danger))
+        : (ta.pressed ? Theme.accent-pressed : (ta.has-hover ? Theme.accent-hover : Theme.accent));
+    border-width: fs.has-focus ? 1.5px : (root.ghost ? 1px : (root.danger-soft ? 1px : 0px));
+    border-color: fs.has-focus
+        ? ((root.ghost || root.danger-soft) ? Theme.accent-focus : Theme.text-primary)
+        : (root.danger-soft ? Theme.danger.with-alpha(0.35)
+            : (ta.has-hover ? Theme.border-strong : Theme.border-default));
+    opacity: root.enabled-btn ? 1.0 : 0.45;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-enabled: root.enabled-btn;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if root.enabled-btn {
+            root.clicked();
+        }
+    }
+
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    content := HorizontalLayout {
+        alignment: center;
+        spacing: 7px;
+        padding-left: root.pad-h;
+        padding-right: root.pad-h;
+
+        if root.icon-path != "": VecIcon {
+            path-data: root.icon-path;
+            icon-size: 14.5px;
+            icon-color: !root.enabled-btn ? Theme.text-disabled
+                : root.danger-soft ? Theme.danger-text
+                : root.ghost ? Theme.text-primary
+                : Theme.on-accent;
+            y: (parent.height - self.height) / 2;
+        }
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: !root.enabled-btn ? Theme.text-disabled
+                : root.danger-soft ? Theme.danger-text
+                : root.ghost ? Theme.text-primary
+                : Theme.on-accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled-btn;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+}
+
+// Quiet inset divider for internal drawer/menu sections ONLY (never edge-to-edge panes)
+export component AfDivider inherits Rectangle {
+    height: 1px;
+    background: Theme.border-divider;
+}
+
+// Subtle grouped tonal card inside Left Drawer tool sub-panels
+export component AfSubCard inherits Rectangle {
+    border-radius: 14px;
+    background: Theme.surface-container-low;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        @children
+    }
+}
+
+// Floating dropdown menu item row (r=12 inside r=18 pad=6 menu — exact concentric math)
+export component MenuItemRow inherits Rectangle {
+    in property <string> label;
+    in property <string> shortcut: "";
+    in property <bool> separator: false;
+    callback clicked();
+
+    height: root.separator ? 9px : 34px;
+    border-radius: 12px;
+    border-width: (!root.separator && fs.has-focus) ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
+    background: !root.separator && (ta.has-hover || fs.has-focus) ? Theme.surface-container-high : transparent;
+    forward-focus: fs;
+
+    accessible-role: none;
+
+    animate background { duration: 100ms; easing: ease-out; }
+
+    if root.separator: Rectangle {
+        x: 10px;
+        y: 4px;
+        width: parent.width - 20px;
+        height: 1px;
+        background: Theme.border-divider;
+    }
+
+    if !root.separator: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        accessible-role: button;
+        accessible-label: root.label;
+        accessible-action-default => { root.clicked(); }
+
+        Text {
+            text: root.label;
+            font-family: Theme.font-sans;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        if root.shortcut != "": Text {
+            text: root.shortcut;
+            font-family: Theme.font-mono;
+            font-size: 11px;
+            font-weight: 400;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    fs := FocusScope {
+        enabled: !root.separator;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !root.separator;
+        mouse-cursor: root.separator ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Eyebrow / section overline
+export component SectionLabel inherits Text {
+    font-family: Theme.font-sans;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+    color: Theme.text-muted;
+}
+
+// Calm neutral Left Drawer tool row (zero rainbow neon boxes, exact r=12 inside r=20 pad=8)
+export component ToolRowCard inherits Rectangle {
+    in property <string> title;
+    in property <string> desc;
+    in property <string> icon-path;
+    callback clicked();
+
+    height: 52px;
+    border-radius: Theme.radius-md;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Theme.accent-focus;
+    background: ta.pressed ? Theme.surface-container-highest
+        : ((ta.has-hover || fs.has-focus) ? Theme.surface-container-high : transparent);
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
+
+    animate background { duration: 110ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: (ta.has-hover || fs.has-focus) ? Theme.icon-well-hover : Theme.icon-well;
+            y: (parent.height - self.height) / 2;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            VecIcon {
+                path-data: root.icon-path;
+                icon-size: 15px;
+                icon-color: (ta.has-hover || fs.has-focus) ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            min-width: 0px;
+
+            Text {
+                text: root.title;
+                font-family: Theme.font-sans;
+                font-size: 12.5px;
+                font-weight: 500;
+                color: Theme.text-primary;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Text {
+                text: root.desc;
+                font-family: Theme.font-sans;
+                font-size: 11.5px;
+                font-weight: 400;
+                color: Theme.text-muted;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+
+        if ta.has-hover || fs.has-focus: VecIcon {
+            path-data: "M9 18l6-6-6-6";
+            icon-size: 14px;
+            icon-color: Theme.text-muted;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Calm matte Home Recommended Tool Card (r=24, pad=16, taut height=112px, neutral circular well)
+export component QuickHomeCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon-path;
+    callback clicked();
+
+    height: 112px;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-xl;
+    background: ta.pressed ? Theme.surface-container-highest
+        : ((ta.has-hover || fs.has-focus) ? Theme.surface-container-high : Theme.surface-container);
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus ? Theme.accent-focus
+        : (ta.has-hover ? Theme.border-strong : Theme.border-hairline);
+    drop-shadow-blur: 14px;
+    drop-shadow-color: Theme.shadow-island;
+    drop-shadow-offset-y: 2px;
+    forward-focus: fs;
+
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-action-default => { root.clicked(); }
+
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: (ta.has-hover || fs.has-focus) ? Theme.icon-well-hover : Theme.icon-well;
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            VecIcon {
+                path-data: root.icon-path;
+                icon-size: 16px;
+                icon-color: (ta.has-hover || fs.has-focus) ? Theme.icon-well-glyph-hover : Theme.icon-well-glyph;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 3px;
+            Text {
+                text: root.title;
+                font-family: Theme.font-sans;
+                font-size: 13px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Text {
+                text: root.subtitle;
+                font-family: Theme.font-sans;
+                font-size: 11px;
+                font-weight: 400;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// M3E Segmented View Pill Track (h=34, r=17, pad=3 -> segments h=28, r=14 exact concentric)
+export component SegmentedViewPill inherits Rectangle {
+    in property <string> current-mode: "single";
+    in property <bool> compact: false;
+    callback mode-selected(string);
+
+    height: 34px;
+    border-radius: 17px;
+    background: Theme.surface-container-low;
+    border-width: 1px;
+    border-color: Theme.border-hairline;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+
+        for seg in [
+            { id: "single", label: "Single", path: "M6 3h12v18H6z" },
+            { id: "continuous", label: "Scroll", path: "M7 3h10v7H7zM7 14h10v7H7z" },
+            { id: "two", label: "Spread", path: "M3 5h8v14H3zM13 5h8v14h-8z" },
+            { id: "organize", label: "Grid", path: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" },
+        ]: Rectangle {
+            height: 28px;
+            width: root.compact ? 30px : sl.preferred-width + 20px;
+            border-radius: 14px;
+            border-width: seg-fs.has-focus ? 1.5px : 0px;
+            border-color: Theme.accent-focus;
+            background: root.current-mode == seg.id
+                ? Theme.accent-soft
+                : ((sta.has-hover || seg-fs.has-focus) ? Theme.surface-container-high : transparent);
+            forward-focus: seg-fs;
+
+            accessible-role: button;
+            accessible-label: seg.label;
+            accessible-action-default => { root.mode-selected(seg.id); }
+
+            animate background { duration: 120ms; easing: ease-out; }
+
+            sl := HorizontalLayout {
+                alignment: center;
+                spacing: 5px;
+                padding-left: root.compact ? 0px : 2px;
+                padding-right: root.compact ? 0px : 2px;
+
+                VecIcon {
+                    path-data: seg.path;
+                    icon-size: 13.5px;
+                    icon-color: root.current-mode == seg.id ? Theme.accent-text : (sta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                    y: (parent.height - self.height) / 2;
+                }
+                if !root.compact: Text {
+                    text: seg.label;
+                    font-family: Theme.font-sans;
+                    font-size: 12px;
+                    font-weight: root.current-mode == seg.id ? 600 : 500;
+                    color: root.current-mode == seg.id ? Theme.accent-text : (sta.has-hover ? Theme.text-primary : Theme.text-secondary);
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            seg-fs := FocusScope {
+                key-pressed(event) => {
+                    if event.text == Key.Space || event.text == Key.Return {
+                        root.mode-selected(seg.id);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            sta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.mode-selected(seg.id); }
+            }
+        }
+    }
+}
+
+// Quiet vertical divider inside floating capsules (1x18px)
+export component CapsuleDivider inherits VerticalLayout {
+    width: 5px;
+    alignment: center;
+    Rectangle {
+        x: 2px;
+        width: 1px;
+        height: 18px;
+        background: Theme.border-divider;
+    }
+}
+
+// Mono pill badge / shortcut keycap
+export component MonoChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> accent: false;
+
+    height: 20px;
+    width: txt.preferred-width + 12px;
+    border-radius: 8px;
+    background: root.accent ? Theme.accent-soft : Theme.surface-container-high;
+
+    txt := Text {
+        text: root.text;
+        font-family: Theme.font-mono;
+        font-size: 10.5px;
+        font-weight: 500;
+        color: root.accent ? Theme.accent-text : Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

@@ -1,0 +1,188 @@
+//! # acroforge-doc
+//!
+//! The editing session and the document-level features built on top of it:
+//! metadata, bookmarks, search, annotations, forms, export and protection.
+//!
+//! The session owns a *file image* — the exact bytes a PDF reader would see —
+//! and every edit produces the next image. That single decision keeps undo,
+//! save, export and incremental writing honest: there is only ever one truth,
+//! and it is a file.
+//!
+//! ```no_run
+//! use acroforge_doc::Session;
+//!
+//! let mut session = Session::open("report.pdf").unwrap();
+//! session.edit(|doc| acroforge_ops::rotate_pages(doc, &[0], 90)).unwrap();
+//! session.save().unwrap();
+//! ```
+
+pub mod advanced;
+pub mod annotate;
+pub mod bookmarks;
+pub mod create;
+pub mod export;
+pub mod export_extra;
+pub mod export_office;
+pub mod form_detect;
+pub mod forms;
+pub mod metadata;
+pub mod pdfa;
+pub mod pii_redact;
+pub mod pipeline;
+pub mod pro_features;
+pub mod protect;
+pub mod sanitize;
+pub mod scan_clean;
+pub mod search;
+pub mod session;
+
+pub use advanced::{
+    accessibility_check, add_attachment, add_stamp, apply_redactions, auto_tag_document,
+    compare_documents, convert_to_grayscale, create_checkbox, create_text_field,
+    export_comments_xfdf, export_form_csv, export_form_xfdf, extract_attachment, hairline_fix,
+    import_form_xfdf, list_attachments, list_fonts, list_images, list_layers, mark_redaction,
+    measure_area, measure_distance, measure_perimeter, optimize_pdf, output_preview_grayscale,
+    preflight_check, reset_form, search_and_redact, sign_document, verify_signatures,
+    AttachmentInfo, AuditFinding, CompareReport, FontInfo, ImageAssetInfo, LayerInfo, MeasureUnit,
+    OptimizeReport, PageDiffSummary, Severity, SignatureInfo, SignatureStatus,
+};
+pub use pro_features::{
+    compare_report_html, create_combo_box, create_signature_field, delete_attachment,
+    export_comments_fdf, export_comments_xfdf_rich, import_comments_fdf, import_comments_xfdf,
+    inspect_raw, ocr_image_to_pdf, parse_page_range, prepare_print_pdf,
+    replace_in_content_stream, replace_text_in_pdf, set_page_labels, sign_document_ed25519,
+    strip_texts_from_page_stream, verify_signatures_full, verify_signatures_with_trusted_keys,
+    LabelStyle, PdfInspection,
+};
+pub use annotate::{add_stamp_upright, AnnotInfo, AnnotStyle, Mark};
+pub use pii_redact::{is_valid_iban, is_valid_luhn, redact_pii, scan_pii, PiiMatch, PiiPreset, PiiRedactReport};
+pub use sanitize::{sanitize_pdf, SanitizeOptions, SanitizeReport};
+pub use bookmarks::Bookmark;
+pub use create::{
+    blank_pdf, create_from_image_bytes, create_from_images, create_from_text, overlay_image,
+    try_blank_pdf, PageSize,
+};
+pub use export::{export_all, export_page, ExportFormat};
+pub use export_extra::{
+    document_csv, document_docx, document_markdown, document_rtf, document_xml, export_page_svg,
+    export_tiff,
+};
+pub use export_office::{
+    document_pptx, document_pptx_bytes, document_pptx_with_scale, document_xlsx,
+    document_xlsx_bytes,
+};
+pub use form_detect::{
+    detect_form_fields, identify_and_create_forms, DetectedField, DetectedFieldKind,
+    FormDetectOptions, FormDetectReport,
+};
+pub use pdfa::{
+    build_minimal_srgb_icc, convert_to_pdfa2b, validate_pdfa2b, validate_pdfx1a, validate_pdfx4,
+    validate_standard, PdfACheckItem, PdfAReport, PdfStandard,
+};
+pub use pipeline::{
+    run_pipeline_bytes, run_pipeline_directory, run_pipeline_json_bytes, run_pipeline_json_dir,
+    PipelineFileReport, PipelineRecipe, PipelineReport, PipelineStep, PipelineStepLog,
+};
+pub use scan_clean::{
+    clean_rgba_buffer, clean_scanned_pdf, estimate_skew_angle, ScanCleanOptions, ScanCleanReport,
+    ScanCleanStats, ScanImageReport,
+};
+pub use forms::{Field, FieldKind};
+pub use metadata::{DocumentInfo, Metadata};
+pub use protect::{protect, remove_protection};
+pub use search::{search, Hit};
+pub use session::Session;
+
+/// The smallest document AcroForge will open on its own: one A4 page with a
+/// title, so a new window is never a blank rectangle.
+pub fn blank_document() -> Vec<u8> {
+    use acroforge_cos::{Dict, Object, PdfBuilder};
+
+    let mut b = PdfBuilder::new();
+
+    let font = b.add(Object::dict([
+        ("Type", Object::name("Font")),
+        ("Subtype", Object::name("Type1")),
+        ("BaseFont", Object::name("Helvetica")),
+        ("Encoding", Object::name("WinAnsiEncoding")),
+    ]));
+
+    let mut resources = Dict::new();
+    let mut fonts = Dict::new();
+    fonts.insert("F1".into(), Object::Ref(font));
+    resources.insert("Font".into(), Object::Dict(fonts));
+
+    let content = b.add_stream(
+        Dict::new(),
+        concat!(
+            "BT\n",
+            "/F1 34 Tf\n",
+            "72 700 Td\n",
+            "(AcroForge) Tj\n",
+            "/F1 12 Tf\n",
+            "0 -30 Td\n",
+            "(Native PDF workspace  \\267  Tervixa Forge) Tj\n",
+            "/F1 10 Tf\n",
+            "0 -22 Td\n",
+            "(This page was generated by AcroForge. Open a file, or start here.) Tj\n",
+            "ET\n",
+            "0.10 0.45 0.95 RG\n",
+            "2 w\n",
+            "72 676 m\n",
+            "523 676 l\n",
+            "S\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let pages_ref = b.add(Object::Null);
+    let page = b.add(Object::dict([
+        ("Type", Object::name("Page")),
+        ("Parent", Object::Ref(pages_ref)),
+        (
+            "MediaBox",
+            Object::Array(vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(595),
+                Object::Int(842),
+            ]),
+        ),
+        ("Resources", Object::Dict(resources)),
+        ("Contents", Object::Ref(content)),
+    ]));
+
+    b.set(
+        pages_ref,
+        Object::dict([
+            ("Type", Object::name("Pages")),
+            ("Kids", Object::Array(vec![Object::Ref(page)])),
+            ("Count", Object::Int(1)),
+        ]),
+    );
+
+    let root = b.add(Object::dict([
+        ("Type", Object::name("Catalog")),
+        ("Pages", Object::Ref(pages_ref)),
+    ]));
+    b.root = Some(root);
+
+    b.finish().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_document_is_a_readable_pdf() {
+        let bytes = blank_document();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let session = Session::from_bytes(bytes, None).unwrap();
+        assert_eq!(session.page_count(), 1);
+        let (w, h) = session.page_size(0).unwrap();
+        assert!((w - 595.0).abs() < 1.0);
+        assert!((h - 842.0).abs() < 1.0);
+    }
+}

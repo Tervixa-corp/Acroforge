@@ -1,0 +1,13 @@
+[package]
+name = "acroforge-ops"
+description = "AcroForge structural page operations: page tree walking, merge, split, rotate, reorder, crop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+acroforge-cos = { workspace = true }
+acroforge-render = { workspace = true }

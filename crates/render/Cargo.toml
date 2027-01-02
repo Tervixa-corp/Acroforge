@@ -1,0 +1,16 @@
+[package]
+name = "acroforge-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "AcroForge PDF page rasteriser: content-stream interpreter, fonts, images."
+
+[dependencies]
+acroforge-cos = { workspace = true }
+tiny-skia = { workspace = true }
+ttf-parser = { workspace = true }
+jpeg-decoder = { workspace = true }
+thiserror = { workspace = true }
